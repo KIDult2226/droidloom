@@ -1,0 +1,12 @@
+#!/usr/bin/bash
+set -eu
+# A package upgrade must not run the old presenter against a new cell protocol.
+if /usr/bin/sha256sum --quiet -c - <<'CHECK'
+58b71622a7796f41f0bab86798708df1784292a13075bbe4fb948da3a06334c6  /usr/bin/droidloom-wayland
+db02ad415487d9214e716c3a751336f72f789a84e6eef132c9d502f37b41299e  /usr/local/libexec/tb522fu-droidloom-wayland-db02ad415487
+CHECK
+then
+    exec /usr/local/libexec/tb522fu-droidloom-wayland-db02ad415487
+fi
+echo 'Droidloom presenter changed: using the packaged version.' >&2
+exec /usr/bin/droidloom-wayland

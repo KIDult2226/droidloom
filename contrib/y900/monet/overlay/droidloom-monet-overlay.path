@@ -1,0 +1,14 @@
+[Unit]
+Description=Watch Dux Matugen palette for DroidLoom Android colors
+
+[Path]
+PathChanged=/home/kidult226/.cache/dms/dms-colors.json
+PathModified=/home/kidult226/.cache/dms/dms-colors.json
+PathChanged=/home/kidult226/.local/state/dms/dms-colors.json
+PathModified=/home/kidult226/.local/state/dms/dms-colors.json
+PathChanged=/home/kidult226/.local/state/DankMaterialShell/dms-colors.json
+PathModified=/home/kidult226/.local/state/DankMaterialShell/dms-colors.json
+Unit=droidloom-monet-overlay.service
+
+[Install]
+WantedBy=multi-user.target

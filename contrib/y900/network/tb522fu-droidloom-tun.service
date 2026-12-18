@@ -1,0 +1,29 @@
+[Unit]
+Description=Droidloom-only TCP, UDP and DNS to the local ClashTUI core
+Requires=tb522fu-droidloom-route.service
+Wants=clashtui_mihomo.service
+After=tb522fu-droidloom-route.service
+StartLimitIntervalSec=90
+StartLimitBurst=5
+
+[Service]
+User=sing-box
+Group=sing-box
+# sing-box lowers the persistent TUN at exit; Linux drops its unicast routes.
+ExecStartPre=/usr/bin/ip link set dev dlproxy0 mtu 1500 up
+ExecStartPre=/usr/bin/ip -4 route replace default dev dlproxy0 table 19751
+ExecStart=/usr/bin/sing-box run -c /etc/tb522fu/droidloom-tun.json
+Restart=on-failure
+RestartSec=3s
+UnsetEnvironment=http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY
+NoNewPrivileges=yes
+# The Linux backend calls SIOCSIFFLAGS even on a pre-created, up TUN.
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost

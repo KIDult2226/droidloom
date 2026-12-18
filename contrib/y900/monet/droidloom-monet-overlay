@@ -1,0 +1,65 @@
+#!/bin/bash
+# Apply the Dux/DMS Matugen palette to Android framework resources through
+# OverlayManagerService's root-only "cmd overlay fabricate" interface.
+set -u
+PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+HOME_DIR="${DROIDLOOM_THEME_HOME:-/home/kidult226}"
+STATE="/run/droidloom-monet-overlay.sha256"
+NAME="DroidloomMonet"
+
+colors=""
+for candidate in \
+    "$HOME_DIR/.cache/dms/dms-colors.json" \
+    "$HOME_DIR/.local/state/dms/dms-colors.json" \
+    "$HOME_DIR/.local/state/DankMaterialShell/dms-colors.json" \
+    "$HOME_DIR/.local/state/DMS/dms-colors.json"; do
+    [ -r "$candidate" ] || continue
+    if [ -z "$colors" ] || [ "$candidate" -nt "$colors" ]; then colors="$candidate"; fi
+done
+[ -n "$colors" ] || exit 0
+command -v jq >/dev/null 2>&1 || exit 0
+
+xml=$(jq -r '
+    ["<overlay>"]
+    + ([.colors.dark | to_entries[] | select(.key != "source_color")
+        | "  <item target=\"color/system_\(.key)_dark\" value=\"0xff\(.value | sub("^#"; ""))\" />"])
+    + ([.colors.light | to_entries[] | select(.key != "source_color")
+        | "  <item target=\"color/system_\(.key)_light\" value=\"0xff\(.value | sub("^#"; ""))\" />"])
+    + ["</overlay>"]
+    | .[]
+' "$colors" 2>/dev/null)
+[ -n "$xml" ] || exit 0
+hash=$(printf '%s\n' "$xml" | sha256sum | awk '{print $1}')
+
+if [ "${1:-}" = "--print" ]; then
+    printf '%s\n' "$xml"
+    exit 0
+fi
+
+# Only one cell runs in this installation; find the unshare helper that owns the
+# Android namespaces. This is the same namespace entry Droidloom's supervisor uses.
+pid=$(pgrep -f 'unshare .*droidloom-supervisor development-enter --spec /etc/droidloom/cell.json' | head -1)
+[ -n "$pid" ] || exit 0
+nsenter_cmd() {
+    nsenter --target "$pid" --mount --uts --ipc --net --pid --cgroup --root --wd --env -- "$@"
+}
+
+list=$(nsenter_cmd /system/bin/cmd overlay list --user 0 2>/dev/null) || exit 0
+if [ -r "$STATE" ] && [ "$(cat "$STATE")" = "$hash" ] \
+        && printf '%s\n' "$list" | grep -qE "\[x\].*com\.android\.shell:$NAME([[:space:]]|$)"; then
+    exit 0
+fi
+
+# The minimal Android image lacks cat(1); write the XML from the host through
+# the cell root instead of piping it through /system/bin/sh.
+printf '%s\n' "$xml" > "/proc/$pid/root/data/local/tmp/droidloom-monet.xml" || exit 0
+if ! nsenter_cmd /system/bin/cmd overlay fabricate --target android --name "$NAME" \
+        --file /data/local/tmp/droidloom-monet.xml >/run/droidloom-monet-overlay.log 2>&1; then
+    echo "droidloom-monet-overlay: fabricate failed" >&2
+    cat /run/droidloom-monet-overlay.log >&2 || true
+    exit 0
+fi
+nsenter_cmd /system/bin/cmd overlay enable --user 0 "com.android.shell:$NAME" \
+    >>/run/droidloom-monet-overlay.log 2>&1 || true
+printf '%s\n' "$hash" > "$STATE"
+logger -t droidloom-monet-overlay "applied palette from $colors sha256=$hash"

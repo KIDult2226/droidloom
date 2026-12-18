@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodic Dux Matugen -> DroidLoom Monet sync
+
+[Timer]
+OnStartupSec=15s
+OnUnitActiveSec=120s
+Unit=droidloom-matugen-theme.service
+
+[Install]
+WantedBy=timers.target

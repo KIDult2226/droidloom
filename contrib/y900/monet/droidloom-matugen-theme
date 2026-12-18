@@ -1,0 +1,112 @@
+#!/bin/bash
+# DroidLoom Monet theme bridge: Dux/DMS Matugen palette -> Android 17 ThemeManagerService.
+# The Dux/DMS matugen run writes dms-colors.json; we turn its seed color into the
+# Settings.Secure theme payload that system_server's ThemeManagerService watches.
+set -u
+PATH="/usr/local/bin:/usr/bin:/bin:${PATH:-}"
+ADB="${ADB:-adb}"
+DEV="${DROIDLOOM_ADB_DEVICE:-10.177.0.2:5555}"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/droidloom"
+STATE_FILE="$STATE_DIR/matugen-theme.json"
+
+colors=""
+for candidate in \
+    "$HOME/.cache/dms/dms-colors.json" \
+    "$HOME/.local/state/dms/dms-colors.json" \
+    "$HOME/.local/state/DankMaterialShell/dms-colors.json" \
+    "$HOME/.local/state/DMS/dms-colors.json"; do
+    [ -r "$candidate" ] || continue
+    if [ -z "$colors" ] || [ "$candidate" -nt "$colors" ]; then colors="$candidate"; fi
+done
+[ -n "$colors" ] || exit 0
+command -v jq >/dev/null 2>&1 || exit 0
+
+seed=$(jq -r '
+    (.mode // "dark") as $m
+    | (.colors[$m].source_color
+       // .colors.dark.source_color
+       // .colors.light.source_color
+       // .colors[$m].primary
+       // .colors.dark.primary
+       // .colors.light.primary
+       // empty)
+    | sub("^#"; "") | ascii_upcase
+' "$colors" 2>/dev/null)
+[ -n "$seed" ] || exit 0
+case "$seed" in
+    [0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F]) seed="FF$seed" ;;
+    [0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F]) seed="FF${seed#??}" ;;
+    *) exit 0 ;;
+esac
+
+settings_json=""
+for candidate in "$HOME/.config/dms/settings.json" "$HOME/.config/DankMaterialShell/settings.json"; do
+    [ -r "$candidate" ] || continue
+    if [ -z "$settings_json" ] || [ "$candidate" -nt "$settings_json" ]; then settings_json="$candidate"; fi
+done
+scheme=""
+[ -n "$settings_json" ] && scheme=$(jq -r '.matugenScheme // empty' "$settings_json" 2>/dev/null || true)
+scheme=$(printf '%s' "$scheme" | tr '[:upper:]' '[:lower:]')
+case "$scheme" in
+    *vibrant*) style=VIBRANT ;;
+    *expressive*) style=EXPRESSIVE ;;
+    *monochrome*) style=MONOCHROMATIC ;;
+    *rainbow*) style=RAINBOW ;;
+    *fruit*|*salad*) style=FRUIT_SALAD ;;
+    *spritz*) style=SPRITZ ;;
+    *) style=TONAL_SPOT ;;
+esac
+
+key="$seed|$style"
+ts=""
+old_key=""
+if [ -r "$STATE_FILE" ]; then
+    old_key=$(jq -r '.key // empty' "$STATE_FILE" 2>/dev/null || true)
+    ts=$(jq -r '._applied_timestamp // empty' "$STATE_FILE" 2>/dev/null || true)
+fi
+if [ "$old_key" != "$key" ] || ! printf '%s' "$ts" | grep -qE '^[0-9]+$'; then
+    ts=$(( $(date +%s) * 1000 ))
+fi
+
+payload=$(jq -cn --argjson ts "$ts" --arg seed "$seed" --arg style "$style" '{
+    "_applied_timestamp": $ts,
+    "android.theme.customization.theme_style": $style,
+    "android.theme.customization.color_source": "preset",
+    "android.theme.customization.seed_color_list": [$seed],
+    "android.theme.customization.system_palette": $seed,
+    "android.theme.customization.accent_color": $seed
+}')
+
+if [ "${1:-}" = "--dry-run" ]; then
+    printf '%s\n' "$payload"
+    exit 0
+fi
+
+# A standalone shell cannot use the user manager's bus without the right runtime
+# environment; connect explicitly because DroidLoom's cell restarts drop the link.
+if ! "$ADB" -s "$DEV" get-state >/dev/null 2>&1; then
+    "$ADB" connect "$DEV" >/dev/null 2>&1 || true
+    sleep 0.4
+fi
+if ! "$ADB" -s "$DEV" get-state >/dev/null 2>&1; then
+    discovered=$("$ADB" devices 2>/dev/null | awk 'NR>1 && $2=="device" {print $1; exit}')
+    [ -n "$discovered" ] || exit 0
+    DEV="$discovered"
+fi
+
+current=$("$ADB" -s "$DEV" shell settings --user 0 get secure theme_customization_overlay_packages 2>/dev/null | tr -d '\r' | sed 's/^null$//')
+if [ "$current" = "$payload" ]; then
+    mkdir -p "$STATE_DIR"
+    jq -cn --arg key "$key" --argjson ts "$ts" --arg seed "$seed" --arg style "$style" \
+        '{key:$key, _applied_timestamp:$ts, seed:$seed, style:$style}' > "$STATE_FILE"
+    exit 0
+fi
+
+escaped=$(printf '%s' "$payload" | sed "s/'/'\\\\''/g")
+if ! "$ADB" -s "$DEV" shell "settings --user 0 put secure theme_customization_overlay_packages '$escaped'" >/dev/null 2>&1; then
+    exit 0
+fi
+mkdir -p "$STATE_DIR"
+jq -cn --arg key "$key" --argjson ts "$ts" --arg seed "$seed" --arg style "$style" \
+    '{key:$key, _applied_timestamp:$ts, seed:$seed, style:$style}' > "$STATE_FILE"
+printf 'droidloom-matugen-theme: applied %s %s\n' "$seed" "$style"

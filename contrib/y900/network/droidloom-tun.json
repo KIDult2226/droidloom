@@ -1,0 +1,21 @@
+{
+  "log": { "level": "error", "timestamp": false },
+  "dns": {
+    "servers": [{ "type": "udp", "tag": "mihomo-dns", "server": "127.0.0.1", "server_port": 1053 }],
+    "disable_cache": true
+  },
+  "inbounds": [{
+    "type": "tun", "interface_name": "dlproxy0", "address": ["172.29.190.1/30"],
+    "mtu": 1500, "auto_route": false, "dns_mode": "disabled", "stack": "gvisor"
+  }],
+  "outbounds": [{
+    "type": "socks", "tag": "clashtui", "server": "127.0.0.1", "server_port": 7892, "version": "5"
+  }],
+  "route": {
+    "rules": [
+      { "port": 53, "action": "hijack-dns" },
+      { "network": "icmp", "action": "reject" }
+    ],
+    "final": "clashtui"
+  }
+}

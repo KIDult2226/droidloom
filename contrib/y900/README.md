@@ -1,0 +1,63 @@
+# Lenovo Y900 / TB522FU DroidLoom port modifications
+
+Fork of `denialwm/droidloom` carrying the Y900 (SM8750 / TB522FU tablet) source changes and runtime helpers found while bringing DroidLoom up on mainline Linux.
+
+## Source changes in this fork
+
+### 1. Supervisor (`runtime/droidloom-supervisor/src/development.rs`, `identity.rs`)
+
+- **Cell `/dev/hw_random`**: Android `ueventd` expects `/dev/hw_random` (0400 `prng_seeder`, uid/gid 1092), while mainline names the misc device `/dev/hwrng` and the cell `/dev` is a synthetic tmpfs. `create_private_dev()` now reads `/sys/class/misc/hw_random/dev` and creates `/dev/hw_random` c 10:183 owned by 1092:1092 mode 0400 when the host exposes a hardware RNG. Without it Android `prng_seeder` hangs forever at boot.
+- **Tablet identity**:
+  - Prefer `HARDWARE_MODEL` from `/etc/machine-info` over the diagnostic device-tree model; TB522FU becomes `ro.product.model=TB522FU`.
+  - For Y900 (`chassis=tablet`, model `TB522FU`, device `y900`): product/device codename `y900`, marketname `Lenovo Legion Y900 13`, `ro.build.characteristics=tablet`, `ro.product.characteristics=tablet`.
+  - Panel defaults the upstream phone image lacks: `ro.sf.lcd_density=400`, `vendor.display.lcd_density=400`.
+  - `debug.mesa.vk.enable.submit.thread=false` for the Y900 Turnip stack to avoid assisted-submit blocking during Surface changes.
+  - Large-screen/embedding defaults: `persist.wm.extensions.activity_embedding_guard_with_android_15=false`, `persist.settings.large_screen_opt.enabled=true`, `persist.sys.app.layout=tablet`.
+  - `product_properties()` replaces those keys only when the host is the Y900 tablet; other hosts are unchanged. Unit test `tablet_properties_replace_generic_defaults_without_changing_other_hosts` covers it.
+
+### 2. Wayland presenter (`graphics/droidloom-wayland/src/`)
+
+- **Title bar hit-box fix** (`title_bar.rs`): only forward `update_wm_capabilities()` when capabilities actually change and force a relayout; `sctk-adwaita` otherwise rebuilds buttons with zero hit boxes on focus changes.
+- **CSD back button** (`title_bar.rs`, from `frame-back/title_bar_add.rs` / `back-button-v2.patch`): 32x32 logical hit area at the title bar's left edge (outside the 30px touch resize corner), separate shm subsurface, white chevron, paired press/release, drift/leave/cancel handling, multi-finger isolation, and focused-task only. Emits one evdev `KEY_BACK` (158) down/up pair; Android maps it to `KEYCODE_BACK`. Full `back_tests.rs` unit-test block is included.
+- **Touch routing** (`main.rs`, `touch-routing.patch`): second contacts during a back-button gesture are swallowed/cancelled instead of reaching Android; back-button touch moves/cancels are consumed.
+- **10-bit window formats** (`main.rs`, `ten-bit-format.patch`): prefer linear `ABGR2101010`/`XRGB2101010` over 8-bit for the presenter's published window target formats, with `preferred_window_format()` and unit test. Falls back to `ARGB8888`/`XRGB8888`.
+- **Colour-space regression tests** (`colour.rs`, `presenter-colour-tests.patch`): SDR dataspaces never acquire an HDR transfer, and only PQ/HLG transfers are classified HDR.
+
+### 3. `debug.renderengine.backend=skiavkthreaded` was a regression — do not enable
+
+A custom experiment set `debug.renderengine.backend=skiavkthreaded` in the vendor build.prop / `droidloom_arm64.mk`. On this Turnip/msm setup that forces SurfaceFlinger's threaded `GaneshVkRenderEngine`; the render engine crashes in its destructor every ~2 min:
+
+```
+FORTIFY: pthread_mutex_lock called on a destroyed mutex
+#04 /vendor/lib64/hw/vulkan.freedreno.so
+#06 surfaceflinger (GrAHardwareBufferUtils::delete_vk_image(void*)+56)
+#07 android::renderengine::skia::GaneshBackendTexture::~GaneshBackendTexture()
+#12 android::renderengine::skia::SkiaRenderEngine::~SkiaRenderEngine()
+#13 android::renderengine::skia::GaneshVkRenderEngine::~GaneshVkRenderEngine()
+#14 RenderEngineThreaded::threadMain
+```
+
+The resulting SurfaceFlinger restarts caused framework restarts, app exits/freezes, and compositor colour anomalies. Removing the property restores the default `Threaded RenderEngine with SkiaGL Backend (Ganesh)` and stops the crash loop. Therefore this fork does **not** carry the `skiavkthreaded` line; the runtime override at `/usr/lib/droidloom/runtime/overrides/vendor/build.prop` must not set it.
+
+### 4. Runtime helpers (`contrib/y900/`)
+
+- `wrappers/tb522fu-droidloomd`: checksum-gated wrapper passing `--supervisor` to the patched aarch64 supervisor; falls back to packaged binaries after a package update.
+- `wrappers/tb522fu-droidloom-window`: checksum-gated wrapper selecting the patched presenter (back button / wide colour) and falling back to the packaged presenter.
+- `monet/`: Dux/DMS Matugen → Android 10 Monet bridge:
+  - `droidloom-matugen-theme` + user units (`ThemeManagerService` settings payload from `dms-colors.json`).
+  - `overlay/droidloom-monet-overlay` root script fabulating `com.android.shell:DroidloomMonet` via `cmd overlay fabricate` / `enable`; `install-root-overlay.sh` installs it.
+  - Overlay timer runs every 15s (was 120s) because a full DroidLoom cell restart loses the fabricated overlay until the next sync; the idempotent script re-fabricates it as soon as Android responds.
+- `idle-stop/`: optional `droidloom-idle-stop` script + systemd timer to stop Android after 300s with no Android window (keeps running while MPRIS `droidloom_*` is active); not enabled by default.
+- `systemd/50-tb522fu-hwrng.conf`, `55-tb522fu-titlebar.conf`: drop-ins pointing DroidLoom services at the wrappers.
+- `fonts/title-fonts.conf`: font fallback config for the presenter title bar.
+- `network/`: `tb522fu-droidloom-route` and sing-box TUN configuration used to isolate cell traffic via the local proxy.
+- `tools/audit.sh`, `tools/acceptance.py`: read-only runtime audit and port acceptance harness.
+- `FINDINGS-hwrng.md`: original prng_seeder finding.
+
+## Verification performed
+
+- Supervisor identity/unit tests and hwrng node verified inside the cell (`/dev/hw_random` 0400 1092:1092, `prng_seeder` starts, host `/dev/hwrng` untouched).
+- Presenter builds and unit tests: title-bar hit box, back-button state machine, placement, touch routing, 10-bit format selection, colour dataspace tests (host/tree build as recorded in `droidloom-port/frame-back/evidence/` and board aarch64 build).
+- Cell restart with `debug.renderengine.backend` removed: `Threaded RenderEngine with SkiaGL Backend (Ganesh)`, zero `RenderEngine` crashes after restart (previously 38 crashes in the crash buffer, every ~2 minutes).
+- Monet overlay: re-applies after cell restart; timer interval 15s; `cmd overlay list` shows `[x] com.android.shell:DroidloomMonet` and framework colors/icon tinting restored.
+- Panel/window: density 400, Settings renders coherent dark Monet theme, icons and text colors normal.
