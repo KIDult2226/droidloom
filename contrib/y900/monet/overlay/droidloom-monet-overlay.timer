@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodic Dux Matugen -> DroidLoom Android colors sync
+
+[Timer]
+OnStartupSec=20s
+OnUnitActiveSec=15s
+Unit=droidloom-monet-overlay.service
+
+[Install]
+WantedBy=timers.target

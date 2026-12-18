@@ -1,0 +1,6 @@
+[Unit]
+Description=Synchronize Dux Matugen palette to DroidLoom Android Monet theme
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/libexec/droidloom-matugen-theme

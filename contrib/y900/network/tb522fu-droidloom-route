@@ -1,0 +1,30 @@
+#!/usr/bin/bash
+set -euo pipefail
+export PATH=/usr/bin
+[[ $(cat /etc/tb522fu/board) == lenovo-tb522fu ]]
+[[ $(jq -r .host_uid /etc/droidloom/cell.json) == 1001 ]]
+# Separate table: upstream recreates both of its own nft tables on cell restart.
+# This also closes the path via the main route if the TUN goes away.
+nft -f - <<'NFT'
+destroy table inet tb522fu_loom
+table inet tb522fu_loom {
+    chain forward {
+        type filter hook forward priority -5; policy accept;
+        iifname "dlh1001" oifname != "dlproxy0" counter drop
+        iifname "dlh1001" ip saddr 10.177.0.2 udp dport 53 counter
+        iifname "dlh1001" ip saddr 10.177.0.2 meta l4proto tcp counter
+        iifname "dlh1001" ip saddr 10.177.0.2 meta l4proto udp counter
+    }
+}
+NFT
+if [[ ! -e /sys/class/net/dlproxy0 ]]; then
+    ip tuntap add dev dlproxy0 mode tun user sing-box
+fi
+[[ $(cat /sys/class/net/dlproxy0/owner) == "$(id -u sing-box)" ]]
+ip address replace 172.29.190.1/30 dev dlproxy0
+# A route without a device survives TUN teardown and prevents main-table fallback.
+ip -4 route replace unreachable default metric 32000 table 19751
+if ! ip -4 rule show pref 19751 | grep -Eq 'from 10\.177\.0\.2 iif dlh1001( \[detached\])? lookup 19751'; then
+    [[ -z $(ip -4 rule show pref 19751) ]]
+    ip -4 rule add pref 19751 from 10.177.0.2/32 iif dlh1001 lookup 19751
+fi

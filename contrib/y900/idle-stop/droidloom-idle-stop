@@ -1,0 +1,75 @@
+#!/bin/bash
+# Stop the Droidloom runtime after it has had no Android window for a while.
+# Upstream 0.1.0-66 has no idle shutdown: closing the last Android window leaves
+# Android (system_server, zygote, netd) running. This watcher only calls the
+# supported `droidloomctl stop`; it never touches Android data or host services.
+# Opt in by copying ../systemd/* to ~/.config/systemd/user/ and enabling the timer.
+set -u
+PORT="${DROIDLOOM_PORT_DIR:-$HOME/.cache/y900-daily/droidloom-port}"
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/droidloom/idle-stop"
+IDLE="${DROIDLOOM_IDLE_STOP_SECONDS:-300}"
+DRY=0
+[ "${1:-}" = "--dry-run" ] && DRY=1
+mkdir -p "$STATE" "$STATE/last-window" 2>/dev/null || true
+now=$(date +%s)
+status=$(droidloomctl --json status 2>/dev/null || true)
+if ! printf '%s' "$status" | grep -q '"state": *"running"'; then
+  rm -f "$STATE/last-window/time"
+  [ $DRY = 1 ] && echo "idle-stop: runtime stopped; nothing to do"
+  exit 0
+fi
+mapfile -t pkgs < <(grep -h "^X-Droidloom-Package=" "$HOME"/.local/share/applications/droidloom-*.desktop 2>/dev/null | cut -d= -f2 | sort -u)
+[ ${#pkgs[@]} -eq 0 ] && exit 0
+windows=""
+if [ -n "${NIRI_SOCKET:-}" ] || compgen -G "$XDG_RUNTIME_DIR/niri.*.sock" >/dev/null; then
+  [ -z "${NIRI_SOCKET:-}" ] && export NIRI_SOCKET="$(compgen -G "$XDG_RUNTIME_DIR/niri.*.sock" | head -1)"
+  windows=$(niri msg --json windows 2>/dev/null | python3 -c 'import json,sys
+try: w=json.load(sys.stdin)
+except Exception: sys.exit(3)
+print("\n".join((x.get("app_id") or "") for x in w))' 2>/dev/null) || exit 0
+elif [ -n "${SWAYSOCK:-}" ]; then
+  windows=$(swaymsg -t get_tree 2>/dev/null | python3 -c 'import json,sys
+try: t=json.load(sys.stdin)
+except Exception: sys.exit(3)
+def walk(n):
+  if n.get("app_id"): print(n["app_id"])
+  for c in n.get("nodes",[])+n.get("floating_nodes",[]): walk(c)
+walk(t)' 2>/dev/null) || exit 0
+else
+  exit 0
+fi
+count=0
+while IFS= read -r w; do
+  [ -z "$w" ] && continue
+  for p in "${pkgs[@]}"; do [ "$w" = "$p" ] && count=$((count+1)); done
+done <<< "$windows"
+if [ $count -gt 0 ]; then
+  printf "%s\n" "$now" > "$STATE/last-window/time"
+  [ $DRY = 1 ] && echo "idle-stop: $count Android window(s) open"
+  exit 0
+fi
+if [ ! -f "$STATE/last-window/time" ]; then
+  printf "%s\n" "$now" > "$STATE/last-window/time"
+  [ $DRY = 1 ] && echo "idle-stop: no Android windows; timer started"
+  exit 0
+fi
+last=$(cat "$STATE/last-window/time" 2>/dev/null || echo "$now")
+elapsed=$(( now - last ))
+if [ "$elapsed" -lt "$IDLE" ]; then
+  [ $DRY = 1 ] && echo "idle-stop: no Android windows for ${elapsed}s of ${IDLE}s"
+  exit 0
+fi
+# A playing media session is a reason to keep Android alive.
+if command -v busctl >/dev/null && busctl --user --no-pager list-names 2>/dev/null | grep -q "org.mpris.MediaPlayer2.droidloom_"; then
+  printf "%s\n" "$now" > "$STATE/last-window/time"
+  [ $DRY = 1 ] && echo "idle-stop: media session active"
+  exit 0
+fi
+if [ $DRY = 1 ]; then
+  echo "idle-stop: would stop after ${elapsed}s without an Android window"
+  exit 0
+fi
+mkdir -p "$STATE/log" 2>/dev/null || true
+printf "%s no Android window for %ss; stopping\n" "$(date -Is)" "$elapsed" >> "$STATE/log/idle-stop.log"
+droidloomctl stop >>"$STATE/log/idle-stop.log" 2>&1 || true
+rm -f "$STATE/last-window/time"

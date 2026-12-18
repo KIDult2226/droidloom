@@ -1,0 +1,7 @@
+[Unit]
+Description=Stop Droidloom after its last Android window closes
+Documentation=file:%h/.cache/y900-daily/droidloom-port/bin/droidloom-idle-stop
+
+[Service]
+Type=oneshot
+ExecStart=%h/.cache/y900-daily/droidloom-port/bin/droidloom-idle-stop

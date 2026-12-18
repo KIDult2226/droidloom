@@ -1,0 +1,7 @@
+[Unit]
+Description=Apply Dux Matugen palette to DroidLoom Android framework colors
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/droidloom-monet-overlay

@@ -1,0 +1,9 @@
+[Unit]
+Description=Limit the Y900 Android cell to the local ClashTUI tunnel
+After=network.target
+Before=droidloomd.service tb522fu-droidloom-tun.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/tb522fu-droidloom-route
+RemainAfterExit=yes

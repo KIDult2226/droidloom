@@ -1,0 +1,14 @@
+[Unit]
+Description=Watch Dux Matugen palette for DroidLoom Monet theme
+
+[Path]
+PathChanged=%h/.cache/dms/dms-colors.json
+PathModified=%h/.cache/dms/dms-colors.json
+PathChanged=%h/.local/state/dms/dms-colors.json
+PathModified=%h/.local/state/dms/dms-colors.json
+PathChanged=%h/.local/state/DankMaterialShell/dms-colors.json
+PathModified=%h/.local/state/DankMaterialShell/dms-colors.json
+Unit=droidloom-matugen-theme.service
+
+[Install]
+WantedBy=default.target

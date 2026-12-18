@@ -1,0 +1,15 @@
+#!/usr/bin/bash
+# Apply the cell-only hwrng and tablet metadata fixes only to this aarch64 pair.
+set -eu
+export PATH=/usr/bin
+if sha256sum --quiet -c - <<'CHECK'
+bcacf8332e6e270bcac5a594b2e5d2a0d7a0a8e937c2c90b3ef93f786c942b86 /usr/bin/droidloomd
+045db103154f2b09d291358cfe38934b46d979e1ab14ace4c848ce57ed5a4b00 /usr/bin/droidloom-supervisor
+18717526a0532c6657bfd313aa954c98460c7db400c43c728049c99f903d25ef /usr/local/libexec/tb522fu-droidloom-supervisor
+fc105fc0cd9c994ae2ea12c7613fa1b7a188314d7c830a6e0727234bea433a66 /usr/local/lib/tb522fu-droidloom/lib64/vulkan/libVkLayer_tb522fu_impeller.so
+CHECK
+then
+    exec /usr/bin/droidloomd --supervisor /usr/local/libexec/tb522fu-droidloom-supervisor
+fi
+echo 'Droidloom runtime changed: using the packaged supervisor.' >&2
+exec /usr/bin/droidloomd
