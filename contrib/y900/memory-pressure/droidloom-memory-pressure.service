@@ -1,0 +1,17 @@
+[Unit]
+Description=DroidLoom host-side PSI memory pressure policy
+Documentation=https://github.com/KIDult2226/droidloom/blob/main/contrib/y900/README.md
+After=local-fs.target droidloomd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/libexec/droidloom-memory-pressure
+Restart=always
+RestartSec=5
+Nice=5
+# No MemoryMax/MemoryHigh on DroidLoom itself: the policy only asks Android
+# ActivityManager to reclaim safe cached/background processes under PSI.
+NoNewPrivileges=false
+
+[Install]
+WantedBy=multi-user.target

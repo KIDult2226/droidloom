@@ -1,0 +1,13 @@
+[Unit]
+Description=Set Y900 Transparent Hugepage policy to madvise
+Documentation=https://github.com/KIDult2226/y900-porting
+After=sysinit.target local-fs.target
+Before=multi-user.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c '[ -w /sys/kernel/mm/transparent_hugepage/enabled ] && echo madvise > /sys/kernel/mm/transparent_hugepage/enabled || true'
+
+[Install]
+WantedBy=multi-user.target
