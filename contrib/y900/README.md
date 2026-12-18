@@ -2,6 +2,14 @@
 
 Fork of `denialwm/droidloom` carrying the Y900 (SM8750 / TB522FU tablet) source changes and runtime helpers found while bringing DroidLoom up on mainline Linux.
 
+## Y900 screenshots
+
+| Overview | Parallel view — Settings | Parallel view — WeChat | QQ tablet login |
+| --- | --- | --- | --- |
+| ![DroidLoom overview](screenshots/overview.png) | ![Settings parallel view](screenshots/parallel-settings.png) | ![WeChat parallel view](screenshots/parallel-wechat.png) | ![QQ login device management](screenshots/qq-tablet-login.png) |
+
+Captured on Lenovo Y900 13" (TB522FU / SM8750), Arch Linux ARM64, niri + Dux Shell 2.0, 3840×2560 @120Hz 3×. Overview shows DroidLoom Settings and PiliPlus as separate Wayland windows; profile avatar is blurred and the QQ device identifiers are masked in the source screenshot. Screenshots are from `Pictures/screenshots/2026-12` on the tablet (`2026-12-17_15-32`, `2026-12-17_11-29`, `2026-12-17_11-40`, `2026-12-18_16-47`).
+
 ## Source changes in this fork
 
 ### 1. Supervisor (`runtime/droidloom-supervisor/src/development.rs`, `identity.rs`)
@@ -46,6 +54,7 @@ The resulting SurfaceFlinger restarts caused framework restarts, app exits/freez
 - `monet/`: Dux/DMS Matugen → Android 10 Monet bridge:
   - `droidloom-matugen-theme` + user units (`ThemeManagerService` settings payload from `dms-colors.json`).
   - `overlay/droidloom-monet-overlay` root script fabulating `com.android.shell:DroidloomMonet` via `cmd overlay fabricate` / `enable`; `install-root-overlay.sh` installs it.
+  - The Android 17 image has no `ThemeManagerService`, so the root overlay route is active: reads the newest `~/.cache/dms/dms-colors.json` / `~/.local/state/dms/dms-colors.json` and overrides 98 semantic roles (`system_<role>_light/dark`, 49 roles) plus `colors_dynamic.xml`; verified `cmd overlay lookup --user 0 android android:color/system_primary_light` switched from AOSP `#ff4c5e8b` to Dux `#ff91453b` (dark `#fffd9c8e`, surface light `#fffff4f2`, surface dark `#ff130d0b`).
   - Overlay timer runs every 15s (was 120s) because a full DroidLoom cell restart loses the fabricated overlay until the next sync; the idempotent script re-fabricates it as soon as Android responds.
 - `idle-stop/`: optional `droidloom-idle-stop` script + systemd timer to stop Android after 300s with no Android window (keeps running while MPRIS `droidloom_*` is active); not enabled by default.
 - `systemd/50-tb522fu-hwrng.conf`, `55-tb522fu-titlebar.conf`: drop-ins pointing DroidLoom services at the wrappers.
@@ -53,6 +62,37 @@ The resulting SurfaceFlinger restarts caused framework restarts, app exits/freez
 - `network/`: `tb522fu-droidloom-route` and sing-box TUN configuration used to isolate cell traffic via the local proxy.
 - `tools/audit.sh`, `tools/acceptance.py`: read-only runtime audit and port acceptance harness.
 - `FINDINGS-hwrng.md`: original prng_seeder finding.
+
+### 5. Parallel view / ActivityEmbedding (Settings & WeChat)
+
+- **Supervisor** (`runtime/droidloom-supervisor/src/identity.rs`): enables
+  `persist.wm.extensions.activity_embedding_guard_with_android_15=false`,
+  `persist.settings.large_screen_opt.enabled=true` and `persist.sys.app.layout=tablet`
+  for the Y900 tablet. This activates ActivityEmbedding for apps with native rules:
+  AOSP Settings and WeChat 8.0.81 show two embedded panes
+  ([Settings](screenshots/parallel-settings.png), [WeChat](screenshots/parallel-wechat.png)).
+- **WeChat split touch**: patched `/usr/lib/droidloom/runtime/lib64/libinputflinger.so`
+  at offset `0x3cd670` (`bl injectInputEventToApplication@plt` → `bl injectInputEvent`)
+  so host input uses display hit-testing and reaches both TaskFragment windows;
+  original/patched SHA-256 `c01c0ad9…` → `3b51b58b…`.
+- **Draggable divider**: `cell.json` override of `/system_ext/framework/androidx.window.extensions.jar`
+  with a smali-patched jar (SHA-256 `312db5ea…`): draggable divider defaults, interactive-divider
+  gate bypassed, 24dp touch strip + 4dp centered handle, and decor surface owner moved to the
+  secondary container. Full details, patch bytes and rollback: [`wechat-split/README.md`](wechat-split/README.md).
+- **Boundary**: only apps that declare ActivityEmbedding rules (Settings, WeChat) split.
+  QQ 9.3.95 has no embedding rules; ZUI-style system-defined parallel view requires patching
+  `services.jar`/`ActivityTaskManager`/`ActivityEmbeddingController` and rebuilding oat — not implemented.
+
+### 6. QQ / WeChat tablet login
+
+- WeChat and QQ run under the Y900 tablet identity (`ro.product.characteristics=tablet`,
+  `persist.sys.app.layout=tablet`, `ro.product.marketname=Lenovo Legion Y900 13`, density 400).
+- WeChat tablet login and split-screen are verified in
+  [`screenshots/parallel-wechat.png`](screenshots/parallel-wechat.png).
+- QQ tablet login is verified in [`screenshots/qq-tablet-login.png`](screenshots/qq-tablet-login.png):
+  QQ's 登录设备管理 shows `TB522FU` as 本机, with the phone (`PLG110`) and Linux desktop
+  (`CachyOS-GPD`) listed 当前在线; device identifiers are masked in the source screenshot.
+- No QR codes, account credentials or chat content are stored in this repository.
 
 ## Verification performed
 
