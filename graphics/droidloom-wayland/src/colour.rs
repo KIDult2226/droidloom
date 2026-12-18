@@ -432,6 +432,34 @@ mod tests {
     }
 
     #[test]
+    fn sdr_dataspaces_never_carry_an_hdr_transfer() {
+        // Every SDR standard (BT.709/601/2020/P3/Adobe RGB) with every SDR
+        // transfer (sRGB, linear, gamma 2.2/2.6/2.8, SMPTE 170M) must keep an
+        // SDR transfer: a 10-bit buffer or a wide gamut alone never turns PQ on.
+        let hdr = [Transfer::Named(11), Transfer::Named(13)];
+        for standard in [0u32, 1, 2, 3, 4, 5, 6, 7, 10, 11] {
+            for transfer in [0u32, 1, 3, 4, 5, 6] {
+                for range in [0u32, 1, 2] {
+                    let ds = (standard << 16) | (transfer << 22) | (range << 27);
+                    let (primaries, tf) = parametric(ds).expect("SDR dataspace names a colour");
+                    assert!(!hdr.contains(&tf), "SDR dataspace {ds:#x} became {tf:?}");
+                    assert!((1..=10).contains(&primaries), "{ds:#x} primaries {primaries}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_pq_and_hlg_transfers_are_hdr() {
+        for transfer in 0u32..=8 {
+            let ds = (6u32 << 16) | (transfer << 22) | (1 << 27);
+            let (_, tf) = parametric(ds).expect("BT.2020 dataspace names a colour");
+            let hdr = matches!(tf, Transfer::Named(11) | Transfer::Named(13));
+            assert_eq!(hdr, transfer == 7 || transfer == 8, "transfer {transfer} -> {tf:?}");
+        }
+    }
+
+    #[test]
     fn video_matrices_follow_the_dataspace() {
         // V0_BT709 limited, V0_JFIF full, BT.2020 PQ limited.
         assert_eq!(ycbcr(0x10c1_0000, 1080), (BT709, LIMITED));
