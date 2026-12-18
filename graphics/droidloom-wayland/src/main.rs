@@ -1145,10 +1145,8 @@ impl App {
         // layouts even when Wayland advertises them. Linear DMA-BUFs keep the
         // shared render targets importable across that boundary, including
         // laptops with multiple GPUs.
-        for fourcc in [DrmFourcc::Argb8888, DrmFourcc::Xrgb8888] {
-            if offered(fourcc).contains(&u64::from(Modifier::Linear)) {
-                return Ok((fourcc, vec![Modifier::Linear], &self.gbm));
-            }
+        if let Some(fourcc) = preferred_window_format(|fourcc| offered(fourcc)) {
+            return Ok((fourcc, vec![Modifier::Linear], &self.gbm));
         }
         // A compositor without linear buffers, as KWin on NVIDIA: its GPU's
         // own layouts it imports and Vulkan, which Android renders with
@@ -4046,8 +4044,21 @@ impl TouchHandler for App {
         if id < 0 || self.touch_contacts.contains_key(&id) {
             self.retire_contacts(None);
         }
+        let others = self.touch_contacts.len()
+            + usize::from(self.title_bars.as_ref().is_some_and(|bars| bars.touched.is_some()));
+        if others > 0 {
+            // A second contact in the same gesture: never BACK, and never a
+            // second finger to the app. Swallow it so its release pairs with
+            // nothing and Android sees no unpaired contact.
+            let on_button = self.back_object_of(&surface).is_some();
+            if on_button || self.back_owns_touch() {
+                self.back_other_contact();
+                self.swallow_contact(id);
+                return;
+            }
+        }
         let finger = (_serial, time, id);
-        if self.title_bar_touched(conn, qh, _touch, &surface, finger, position) {
+        if self.title_bar_touched(conn, qh, _touch, &surface, finger, position, others) {
             return;
         }
         let Some(object) = self.task_for_surface(&surface) else {
@@ -4090,6 +4101,9 @@ impl TouchHandler for App {
         if self.touch.as_ref() != Some(_touch) {
             return;
         }
+        if self.take_swallowed(id) {
+            return;
+        }
         if self.title_bar_released(conn, qh, _touch, (_serial, time, id)) {
             return;
         }
@@ -4116,6 +4130,9 @@ impl TouchHandler for App {
         position: (f64, f64),
     ) {
         if self.touch.as_ref() != Some(_touch) {
+            return;
+        }
+        if self.back_touch_moved(id, position) {
             return;
         }
         let Some(mut contact) = self.touch_contacts.get(&id).copied() else {
@@ -4161,6 +4178,8 @@ impl TouchHandler for App {
         if self.touch.as_ref() != Some(_touch) {
             return;
         }
+        self.clear_swallowed();
+        self.back_touch_cancelled();
         self.retire_contacts(None);
     }
 }
@@ -4969,6 +4988,28 @@ mod output_power_test;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn window_formats_prefer_ten_bit_then_fall_back() {
+        let linear = u64::from(Modifier::Linear);
+        let pick = |available: &[DrmFourcc]| {
+            let set: Vec<u32> = available.iter().map(|f| *f as u32).collect();
+            preferred_window_format(move |f| {
+                if set.contains(&(f as u32)) { vec![linear] } else { Vec::new() }
+            })
+        };
+        assert_eq!(pick(&[DrmFourcc::Abgr2101010, DrmFourcc::Argb8888]), Some(DrmFourcc::Abgr2101010));
+        assert_eq!(pick(&[DrmFourcc::Xrgb2101010, DrmFourcc::Xrgb8888]), Some(DrmFourcc::Xrgb2101010));
+        assert_eq!(pick(&[DrmFourcc::Argb8888]), Some(DrmFourcc::Argb8888));
+        assert_eq!(pick(&[]), None);
+        // A 10-bit format offered only with a tiled modifier is not taken.
+        assert_eq!(
+            preferred_window_format(|f| {
+                if f == DrmFourcc::Abgr2101010 { vec![1] } else { Vec::new() }
+            }),
+            None
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -5178,4 +5219,24 @@ mod tests {
         assert!(presentation_timestamp_nanos(0, 1_000_000_000).is_err());
         assert!(presentation_refresh_period(0, 0).is_err());
     }
+}
+
+/// Window-target formats the presenter offers Android, best first. 10-bit keeps
+/// a PQ/BT.2020 frame's precision on the composed path and the direct path the
+/// upstream SurfaceFlinger patch already allows (AB30, XB30, AB4H); the 8-bit
+/// pair stays last so a compositor that offers only that keeps working. Linear
+/// only: compressed or tiled layouts can differ between host and Android Mesa,
+/// and a linear DMA-BUF imports across that boundary.
+const WINDOW_FORMATS: [DrmFourcc; 4] = [
+    DrmFourcc::Abgr2101010,
+    DrmFourcc::Xrgb2101010,
+    DrmFourcc::Argb8888,
+    DrmFourcc::Xrgb8888,
+];
+
+/// The first window format the compositor offers with a linear modifier.
+fn preferred_window_format(offered: impl Fn(DrmFourcc) -> Vec<u64>) -> Option<DrmFourcc> {
+    WINDOW_FORMATS
+        .into_iter()
+        .find(|fourcc| offered(*fourcc).contains(&u64::from(Modifier::Linear)))
 }
