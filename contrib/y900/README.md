@@ -94,6 +94,41 @@ The resulting SurfaceFlinger restarts caused framework restarts, app exits/freez
   (`CachyOS-GPD`) listed 当前在线; device identifiers are masked in the source screenshot.
 - No QR codes, account credentials or chat content are stored in this repository.
 
+### 7. THP runtime policy persistence
+
+The kernel still defaults to `TRANSPARENT_HUGEPAGE_ALWAYS`; previously the
+runtime switch to `madvise` was lost on reboot. `systemd/tb522fu-thp-madvise.service`
+is a oneshot unit that writes `madvise` to
+`/sys/kernel/mm/transparent_hugepage/enabled` during early boot and stays
+`active (exited)` as a marker. On the board it is enabled and verified:
+`always [madvise] never`. Rollback is `echo always > .../enabled` and
+`systemctl disable --now tb522fu-thp-madvise.service`.
+
+### 8. DroidLoom host-side memory pressure policy
+
+Android's LMKD endpoint in DroidLoom is `droidloom-lmkd-compat`, an explicitly
+non-killing protocol stub. To cover real host memory pressure without imposing
+`memory.max`/`memory.high` on DroidLoom (kept `max` for games like Genshin),
+`memory-pressure/droidloom-memory-pressure` runs as a root systemd service:
+
+- Samples every 5 s: `/proc/pressure/memory` (`some`/`full`), `MemAvailable`,
+  DroidLoom cgroup `memory.current` (`/sys/fs/cgroup/system.slice/droidloomd.service/supervisor`).
+- Requires sustained pressure (default 2 samples) and DroidLoom holding at
+  least 1024 MiB. Default trigger: `MemAvailable < 1536 MiB` with PSI
+  `some.avg10 >= 10` or `full.avg10 >= 3`, or severe `MemAvailable < 512 MiB`.
+- Action: `nsenter --target <host system_server pid> ... /system/bin/am kill-all`
+  (Android ActivityManager's safe cached/background process kill; foreground
+  games/visible apps are not cached processes and are preserved). 30 s cooldown
+  limits thrashing; failures/absence of the cell are logged and skipped.
+- Tunables: `DROIDLOOM_MP_INTERVAL`, `_SAMPLES`, `_PSI_SOME`, `_PSI_FULL`,
+  `_AVAILABLE_MB`, `_SEVERE_MB`, `_MIN_GROUP_MB`, `_COOLDOWN`, `_DRY_RUN`,
+  `_ONCE`.
+- Board install: `/usr/local/libexec/droidloom-memory-pressure` +
+  `/etc/systemd/system/droidloom-memory-pressure.service`, enabled and active.
+  Dry-run forced-pressure check identified host `system_server` pid and emitted
+  `would run am kill-all via nsenter target=...`; normal live sample was idle
+  (`avail≈4825 MiB, PSI some=0.41, droidloom≈4981 MiB`) and killed nothing.
+
 ## Verification performed
 
 - Supervisor identity/unit tests and hwrng node verified inside the cell (`/dev/hw_random` 0400 1092:1092, `prng_seeder` starts, host `/dev/hwrng` untouched).
