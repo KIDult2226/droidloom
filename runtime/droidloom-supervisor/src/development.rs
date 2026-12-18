@@ -1871,6 +1871,22 @@ fn create_private_dev(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentErr
         make_device_node(&dev.join(name), "c", major, minor, mode)?;
     }
 
+    // Android's ueventd expects /dev/hw_random at 0400 prng_seeder, but
+    // mainline names this misc device hwrng and the cell's /dev is synthetic,
+    // so ueventd creates no node and Android's prng_seeder waits forever.
+    // Expose the host hardware RNG at the path Android expects; only
+    // prng_seeder (host uid 1092, the same uid Android uses here) can read it.
+    if let Ok(text) = fs::read_to_string("/sys/class/misc/hw_random/dev") {
+        if let Some((major, minor)) = text.trim().split_once(':') {
+            if let (Ok(major), Ok(minor)) = (major.parse::<u32>(), minor.parse::<u32>()) {
+                let node = dev.join("hw_random");
+                make_device_node(&node, "c", major, minor, "400")?;
+                std::os::unix::fs::chown(&node, Some(1092), Some(1092))
+                    .map_err(|source| io_error("set hw_random owner", source))?;
+            }
+        }
+    }
+
     // The pinned CI base contains ext4-payload APEX packages. apexd obtains
     // unused loop minors through loop-control; provide only loop devices, not
     // the host block-device tree that ueventd would otherwise recreate.

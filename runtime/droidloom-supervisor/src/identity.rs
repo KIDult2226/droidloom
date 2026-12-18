@@ -1,7 +1,7 @@
 //! Android names the device after its host.
 //!
-//! The model comes from the device tree, as the host's own About page shows
-//! it. The maker is the model's first word when the device tree's first
+//! Prefer the host's hardware model from machine-info over a diagnostic
+//! device-tree description. The maker is the tree model's first word when its first
 //! compatible names the same vendor, as in `oneplus,iceland` for "OnePlus Pad
 //! 4"; Android reports it as manufacturer and brand. The device name is the host's pretty hostname, else its hostname;
 //! Android's system server copies it into `Settings.Global.DEVICE_NAME`.
@@ -67,6 +67,12 @@ impl Identity {
     }
 }
 
+fn is_y900_tablet(identity: &Identity) -> bool {
+    identity.chassis.as_deref() == Some("tablet")
+        && identity.model == "TB522FU"
+        && identity.device == "y900"
+}
+
 pub(crate) fn host() -> Identity {
     let read = |path| fs::read_to_string(path).ok();
     let tree_model = read(DEVICE_TREE_MODEL).and_then(|model| value(&model));
@@ -80,8 +86,12 @@ pub(crate) fn host() -> Identity {
         .and_then(device_code)
         .unwrap_or_else(|| DEFAULT_DEVICE.to_owned());
     let product = product_name(&device);
-    let model = tree_model.unwrap_or_else(|| DEFAULT_MODEL.to_owned());
     let info = read(MACHINE_INFO);
+    let model = info
+        .as_deref()
+        .and_then(|info| machine_info(info, "HARDWARE_MODEL"))
+        .or(tree_model)
+        .unwrap_or_else(|| DEFAULT_MODEL.to_owned());
     let name = info
         .as_deref()
         .and_then(|info| machine_info(info, "PRETTY_HOSTNAME"))
@@ -91,7 +101,13 @@ pub(crate) fn host() -> Identity {
         .and_then(|info| machine_info(info, "CHASSIS"))
         .or_else(|| read(DEVICE_TREE_CHASSIS).and_then(|chassis| value(&chassis)))
         .or_else(|| read(DMI_CHASSIS).and_then(|number| dmi_chassis(&number)));
-    Identity { model, maker, device, product, name, chassis }
+    let mut identity = Identity { model, maker, device, product, name, chassis };
+    if is_y900_tablet(&identity) {
+        // Use the real device codename for the Y900 instead of the generic
+        // Droidloom product prefix; app-property release fixes also read this.
+        identity.product = "y900".to_owned();
+    }
+    identity
 }
 
 /// The SMBIOS chassis types that are phones and tablets. Laptops, convertibles
@@ -157,6 +173,25 @@ pub(crate) fn partition_property<'a>(key: &str, identity: &'a Identity) -> Optio
 /// Replaces the image's model, brand, device, product name, and device name in
 /// product properties, which Android loads last.
 pub(crate) fn product_properties(original: &str, identity: &Identity) -> String {
+    let tablet = identity.chassis.as_deref() == Some("tablet");
+    // The Android image has no panel density. A wm override alone leaves apps
+    // comparing the fallback 213 dpi against the tablet's logical 400 dpi.
+    // Guest Turnip's assisted submit can block Flutter during Surface changes.
+    // The pinned phone base image did not inherit window_extensions.mk, so
+    // enable Activity Embedding for all apps and Settings' own two-pane rules.
+    let y900 = is_y900_tablet(identity);
+    let panel_defaults = [
+        ("ro.sf.lcd_density", "400"),
+        ("vendor.display.lcd_density", "400"),
+        ("debug.mesa.vk.enable.submit.thread", "false"),
+        ("persist.wm.extensions.activity_embedding_guard_with_android_15", "false"),
+        ("persist.settings.large_screen_opt.enabled", "true"),
+        ("persist.sys.app.layout", "tablet"),
+        ("ro.product.characteristics", "tablet"),
+        ("ro.product.marketname", "Lenovo Legion Y900 13"),
+        ("ro.product.product.marketname", "Lenovo Legion Y900 13"),
+    ];
+    let overrides = if y900 { &panel_defaults[..] } else { &[] };
     let mut output = String::with_capacity(original.len() + 256);
     for line in original.lines() {
         if line.split_once('=').is_some_and(|(key, _)| {
@@ -167,6 +202,8 @@ pub(crate) fn product_properties(original: &str, identity: &Identity) -> String 
                 || NAME_PROPERTIES.contains(&key)
                 || key == DEVICE_NAME_PROPERTY
                 || key == CHASSIS_PROPERTY
+                || (tablet && key == "ro.build.characteristics")
+                || overrides.iter().any(|(name, _)| *name == key)
         }) {
             continue;
         }
@@ -183,14 +220,22 @@ pub(crate) fn product_properties(original: &str, identity: &Identity) -> String 
     for key in DEVICE_PROPERTIES {
         output.push_str(&format!("{key}={}\n", identity.device));
     }
+    let product_name = if y900 { "y900" } else { identity.product.as_str() };
     for key in NAME_PROPERTIES {
-        output.push_str(&format!("{key}={}\n", identity.product));
+        output.push_str(&format!("{key}={product_name}\n"));
     }
     if let Some(name) = &identity.name {
         output.push_str(&format!("{DEVICE_NAME_PROPERTY}={name}\n"));
     }
     if let Some(chassis) = &identity.chassis {
         output.push_str(&format!("{CHASSIS_PROPERTY}={chassis}\n"));
+    }
+    // Apps use the Android property, not the private alarm-policy property.
+    if tablet {
+        output.push_str("ro.build.characteristics=tablet\n");
+    }
+    for (key, value) in overrides {
+        output.push_str(&format!("{key}={value}\n"));
     }
     output
 }
@@ -302,6 +347,53 @@ mod tests {
         assert!(result.contains("ro.product.product.brand=Droidloom\n"));
         assert!(result.contains("ro.product.product.device=droidloom\n"));
         assert!(result.contains("ro.product.product.name=droidloom\n"));
+    }
+
+    #[test]
+    fn tablet_properties_replace_generic_defaults_without_changing_other_hosts() {
+        let info = "HARDWARE_MODEL=TB522FU\nCHASSIS=tablet\n";
+        let mut host = Identity {
+            model: machine_info(info, "HARDWARE_MODEL").unwrap(),
+            maker: Some("Lenovo".into()),
+            device: "y900".into(),
+            product: "droidloom_y900".into(),
+            name: None,
+            chassis: machine_info(info, "CHASSIS"),
+        };
+        let image = "ro.build.characteristics=default\nro.sf.lcd_density=213\ndebug.mesa.vk.enable.submit.thread=true\n";
+        let tablet = product_properties(image, &host);
+        assert!(tablet.contains("ro.product.model=TB522FU\n"));
+        assert!(tablet.contains("ro.droidloom.chassis=tablet\n"));
+        assert!(tablet.contains("ro.build.characteristics=tablet\n"));
+        assert!(!tablet.contains("characteristics=default"));
+        assert!(tablet.contains("ro.sf.lcd_density=400\n"));
+        assert!(tablet.contains("vendor.display.lcd_density=400\n"));
+        assert!(tablet.contains("debug.mesa.vk.enable.submit.thread=false\n"));
+        assert!(tablet.contains("persist.wm.extensions.activity_embedding_guard_with_android_15=false\n"));
+        assert!(tablet.contains("persist.settings.large_screen_opt.enabled=true\n"));
+        assert!(tablet.contains("persist.sys.app.layout=tablet\n"));
+        assert!(tablet.contains("ro.product.characteristics=tablet\n"));
+        assert!(tablet.contains("ro.product.marketname=Lenovo Legion Y900 13\n"));
+        assert!(tablet.contains("ro.product.product.marketname=Lenovo Legion Y900 13\n"));
+        assert!(tablet.contains("ro.product.name=y900\n"));
+        assert!(tablet.contains("ro.product.product.name=y900\n"));
+        assert!(!tablet.contains("ro.product.name=droidloom_y900"));
+        assert!(!tablet.contains("ro.sf.lcd_density=213"));
+        assert!(!tablet.contains("submit.thread=true"));
+        assert_eq!(product_properties(&tablet, &host), tablet);
+        host.device = "another-tablet".into();
+        let other = product_properties(image, &host);
+        assert!(other.contains("ro.sf.lcd_density=213\n"));
+        assert!(other.contains("debug.mesa.vk.enable.submit.thread=true\n"));
+        assert!(!other.contains("vendor.display.lcd_density="));
+        assert!(!other.contains("activity_embedding_guard_with_android_15"));
+        assert!(!other.contains("persist.settings.large_screen_opt.enabled"));
+        assert!(!other.contains("persist.sys.app.layout"));
+        assert!(!other.contains("ro.product.characteristics"));
+        assert!(!other.contains("ro.product.marketname"));
+        assert!(other.contains("ro.product.name=droidloom_y900\n"));
+        host.chassis = None;
+        assert!(product_properties(image, &host).starts_with(image));
     }
 
     #[test]
