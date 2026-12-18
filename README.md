@@ -1,3 +1,49 @@
+> [!IMPORTANT]
+> **Y900 / TB522FU (SM8750) fork modifications** — maintained by [KIDult2226](https://github.com/KIDult2226) · fork of [`denialwm/droidloom`](https://github.com/denialwm/droidloom) · part of the [Y900 / TB522FU Linux porting hub](https://github.com/KIDult2226/y900-porting).
+>
+> **通用 / Universal**
+> - Supervisor exports `/dev/hw_random` (0400 `prng_seeder`) inside the cell so Android's `prng_seeder` starts instead of hanging.
+> - Wayland presenter: title-bar hit-box fix, CSD back button with multi-finger-safe touch routing, 10-bit `ABGR2101010`/`XRGB2101010` window formats and colour-space regression tests.
+> - Runtime helpers under [`contrib/y900/`](contrib/y900/): Matugen → Android Monet overlay bridge, idle-stop, network isolation, audit/acceptance tools.
+>
+> **Y900 / TB522FU 专用 / specific**
+> - TB522FU tablet identity (400 dpi, `Lenovo Legion Y900 13`, codename `y900`, `persist.sys.app.layout=tablet`, Turnip submit-thread workaround); QQ / WeChat tablet login.
+> - ActivityEmbedding parallel view for Settings and WeChat (draggable divider override + split touch routing fix); Dux Matugen Monet dynamic colours (`cmd overlay fabricate`, 98 semantic roles).
+> - Removed the `debug.renderengine.backend=skiavkthreaded` experiment (SurfaceFlinger GaneshVkRenderEngine crash loop); default GaneshGL backend is kept.
+>
+> **Detailed notes / evidence**: [`contrib/y900/README.md`](contrib/y900/README.md) · [`contrib/y900/wechat-split/README.md`](contrib/y900/wechat-split/README.md) · **Support**: Arch Linux ARM64 aarch64 (Y900).
+
+---
+
+## Y900 / TB522FU 实机总览 / Overview
+
+![Y900 DroidLoom 桌面总览 — Settings 与 PiliPlus 并排窗口](contrib/y900/screenshots/overview.png)
+
+实机:Lenovo Y900 13"（TB522FU / SM8750）· Arch Linux ARM64 · niri + Dux Shell 2.0 · 3840×2560 @120Hz 3× HiDPI · Android 17 / DroidLoom 0.1.0-66。总览中 Settings 与 PiliPlus 是各自独立的 Wayland 窗口；个人头像已模糊。
+
+### 一眼看懂有什么改变 / At a glance
+
+| 方面 | 上游原版 | Y900 / 本 fork |
+| --- | --- | --- |
+| 启动随机数 | cell 内无 `/dev/hw_random`,Android `prng_seeder` 挂起 | supervisor 读取 `/sys/class/misc/hw_random/dev` 创建 cell-only `/dev/hw_random`(0400 `prng_seeder`) |
+| 平板身份 | 通用手机身份 | TB522FU tablet 属性、400 dpi、`Lenovo Legion Y900 13`、codename `y900`、`persist.sys.app.layout=tablet`;QQ/微信以平板模式登录 |
+| 平行视界 | 无 ActivityEmbedding 配置 | 开启 ActivityEmbedding;Settings 双栏、微信可拖动分栏;修复分栏左栏触摸(display hit-testing) |
+| 标题栏/输入/像素 | 基础 presenter | CSD 返回按钮(防多指误触)、title-bar hit-box 修复、10-bit 窗口格式 |
+| 取色 | 固定 AOSP 颜色 | Dux/DMS Matugen palette → root `cmd overlay fabricate` 覆盖 98 个 `system_<role>_light/dark`,15s 同步,cell 重启后自动重放 |
+| 稳定性 | 曾试 `skiavkthreaded` 后约 2 分钟崩溃 | 不携带该属性;恢复 GaneshGL 后端,重启后零 RenderEngine 崩溃 |
+
+### 实机截图 / Screenshots
+
+| 功能 | 截图 |
+| --- | --- |
+| 平行视界:Android Settings 双栏 | ![Settings parallel view](contrib/y900/screenshots/parallel-settings.png) |
+| 平行视界:微信平板界面 + 可拖动分栏 | ![WeChat parallel view](contrib/y900/screenshots/parallel-wechat.png) |
+| QQ 平板登录(设备管理:`TB522FU 本机`,手机与 Linux 端当前在线;标识已打码) | ![QQ tablet login](contrib/y900/screenshots/qq-tablet-login.png) |
+
+平行视界只对自带 ActivityEmbedding 规则的应用生效(Settings、微信等);QQ 无该规则,系统级 ZUI 式规则未实现。详细补丁、哈希与回滚见 [`contrib/y900/wechat-split/README.md`](contrib/y900/wechat-split/README.md)。
+
+---
+
 # Droidloom
 
 **Android apps, with Linux in charge.**
