@@ -14,9 +14,16 @@ use tiny_skia::{Color, Pixmap, PremultipliedColorU8};
 const CANTARELL: &[u8] = include_bytes!("Cantarell-Regular.ttf");
 
 #[derive(Debug)]
+struct LoadedFont {
+    mmap: memmap2::Mmap,
+    index: u32,
+    bold: bool,
+}
+
+#[derive(Debug)]
 pub struct AbGlyphTitleText {
     title: String,
-    font: Option<(memmap2::Mmap, FontPreference)>,
+    font: Option<LoadedFont>,
     original_px_size: f32,
     size: PxScale,
     color: Color,
@@ -27,9 +34,7 @@ impl AbGlyphTitleText {
     pub fn new(color: Color) -> Self {
         let font_pref = config::titlebar_font().unwrap_or_default();
         let font_pref_pt_size = font_pref.pt_size;
-        let font = font_file_matching(&font_pref)
-            .and_then(|f| mmap(&f))
-            .map(|mmap| (mmap, font_pref));
+        let font = load_font(&font_pref);
 
         let size = parse_font(&font)
             .pt_to_px_scale(font_pref_pt_size)
@@ -88,12 +93,12 @@ impl AbGlyphTitleText {
             .chars()
             .filter(|c| !c.is_control() && primary.glyph_id(*c).0 == 0)
             .collect();
-        let fallback_mmap = (!missing.is_empty())
-            .then(|| fallback_font_file(&missing).and_then(|file| mmap(&file)))
+        let fallback_loaded = (!missing.is_empty())
+            .then(|| fallback_font(&missing))
             .flatten();
-        let fallback_ref = fallback_mmap
+        let fallback_ref = fallback_loaded
             .as_ref()
-            .and_then(|mmap| FontRef::try_from_slice(mmap).ok());
+            .and_then(|loaded| FontRef::try_from_slice_and_index(&loaded.mmap, loaded.index).ok());
         let fallback = fallback_ref.as_ref().map(|font| font.as_scaled(self.size));
 
         let glyphs = self.layout(&primary, fallback.as_ref());
@@ -104,17 +109,15 @@ impl AbGlyphTitleText {
         let all_px_bounds = glyphs.iter().map(|g| g.px_bounds()).reduce(|mut b, next| {
             b.min.x = b.min.x.min(next.min.x);
             b.max.x = b.max.x.max(next.max.x);
-            // min(0.0): consistently allocate enough for the whole ascent even
-            //           if all glyphs don't need that much, makes positioning easier later.
-            //           If removed the pixmap will be exactly sized, but we'd need a
-            //           vertical offset to render, say "Tg" vs "gg", consistently
-            b.min.y = b.min.y.min(next.min.y).min(0.0);
+            b.min.y = b.min.y.min(next.min.y);
             b.max.y = b.max.y.max(next.max.y);
             b
         })?;
 
-        let width = all_px_bounds.width() as _;
-        let mut pixmap = Pixmap::new(width, all_px_bounds.height() as _)?;
+        // Size the pixmap to the visible glyph ink, not the font's full ascent
+        // line box, so the title bar can center the actual text pixels.
+        let width = all_px_bounds.width().max(1.0) as u32;
+        let mut pixmap = Pixmap::new(width, all_px_bounds.height().max(1.0) as u32)?;
         let pixels = pixmap.pixels_mut();
 
         for glyph in glyphs {
@@ -123,14 +126,19 @@ impl AbGlyphTitleText {
             // pixmap-x=0 means the *left most pixel*, equivalent to
             // px_bounds.min.x which *may be non-zero* (and similarly with y)
             // so `- px_bounds.min` converts the left-most/top-most to 0
-            let pixmap_left = bounds.min.x as u32 - all_px_bounds.min.x as u32;
-            let pixmap_top = bounds.min.y as u32 - all_px_bounds.min.y as u32;
+            let pixmap_left = (bounds.min.x - all_px_bounds.min.x) as i32;
+            let pixmap_top = (bounds.min.y - all_px_bounds.min.y) as i32;
             glyph.draw(|x, y, c| {
                 // `ab_glyph` may return values greater than 1.0, but they are defined to be
                 // same as 1.0. For our purposes, we need to constrain this value.
                 let c = c.min(1.0);
 
-                let p_idx = (pixmap_top + y) * width + pixmap_left + x;
+                let px = pixmap_left + x as i32;
+                let py = pixmap_top + y as i32;
+                if px < 0 || py < 0 {
+                    return;
+                }
+                let p_idx = py as u32 * width + px as u32;
                 let Some(pixel) = pixels.get_mut(p_idx as usize) else {
                     debug_assert!(
                         false,
@@ -204,35 +212,44 @@ impl AbGlyphTitleText {
 }
 
 /// Parse the memmapped system font or fallback to built-in cantarell.
-fn parse_font(sys_font: &Option<(memmap2::Mmap, FontPreference)>) -> FontRef<'_> {
+fn parse_font(sys_font: &Option<LoadedFont>) -> FontRef<'_> {
     match sys_font {
-        Some((mmap, font_pref)) => {
-            FontRef::try_from_slice(mmap)
-                .map(|mut f| {
-                    // basic "bold" handling for variable fonts
-                    if font_pref
-                        .style
-                        .as_deref()
-                        .is_some_and(|s| s.eq_ignore_ascii_case("bold"))
-                    {
-                        f.set_variation(b"wght", 700.0);
-                    }
-                    f
-                })
-                .unwrap_or_else(|_| {
-                    // We control the default font, so I guess it's fine to unwrap it
-                    #[allow(clippy::unwrap_used)]
-                    FontRef::try_from_slice(CANTARELL).unwrap()
-                })
-        }
-        // We control the default font, so I guess it's fine to unwrap it
-        #[allow(clippy::unwrap_used)]
-        _ => FontRef::try_from_slice(CANTARELL).unwrap(),
+        Some(loaded) => FontRef::try_from_slice_and_index(&loaded.mmap, loaded.index)
+            .map(|mut f| {
+                // basic "bold" handling for variable fonts
+                if loaded.bold {
+                    f.set_variation(b"wght", 700.0);
+                }
+                f
+            })
+            .unwrap_or_else(|_| cantarell()),
+        None => cantarell(),
     }
 }
 
-/// Font-config without dynamically linked dependencies
-fn font_file_matching(pref: &FontPreference) -> Option<File> {
+#[allow(clippy::unwrap_used)]
+fn cantarell() -> FontRef<'static> {
+    // We control the default font, so I guess it's fine to unwrap it
+    FontRef::try_from_slice(CANTARELL).unwrap()
+}
+
+fn load_font(pref: &FontPreference) -> Option<LoadedFont> {
+    let (file, index) = font_file_matching(pref)?;
+    let mmap = mmap(&file)?;
+    Some(LoadedFont {
+        mmap,
+        index,
+        bold: pref
+            .style
+            .as_deref()
+            .is_some_and(|style| style.eq_ignore_ascii_case("bold")),
+    })
+}
+
+/// Font-config without dynamically linked dependencies. The face index is
+/// required for TrueType collections: Noto Sans CJK ships JP/KR/SC/TC/HK in
+/// one `.ttc`, and loading index 0 would silently draw Japanese glyph variants.
+fn font_file_matching(pref: &FontPreference) -> Option<(File, u32)> {
     let mut pattern = pref.name.clone();
     if let Some(style) = &pref.style {
         pattern.push(':');
@@ -241,34 +258,48 @@ fn font_file_matching(pref: &FontPreference) -> Option<File> {
     font_file_for_pattern(&pattern)
 }
 
-fn font_file_for_pattern(pattern: &str) -> Option<File> {
+fn font_file_for_pattern(pattern: &str) -> Option<(File, u32)> {
     // Droidloom's old presenter wrapper exported a private FONTCONFIG_FILE
     // that replaced the body font with a mono CJK face because ab_glyph had
     // no fallback. Resolve the real system fonts here so that workaround can
     // be removed without changing title typography.
-    Command::new("fc-match")
+    let output = Command::new("fc-match")
         .env_remove("FONTCONFIG_FILE")
         .env_remove("FONTCONFIG_PATH")
         .arg("-f")
-        .arg("%{file}")
+        .arg("%{file}\n%{index}\n")
         .arg(pattern)
         .output()
-        .ok()
-        .and_then(|out| String::from_utf8(out.stdout).ok())
-        .and_then(|path| File::open(path.trim()).ok())
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8(output.stdout).ok()?;
+    let mut lines = stdout.lines();
+    let path = lines.next()?.trim();
+    let index = lines
+        .next()
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    File::open(path).ok().map(|file| (file, index))
 }
 
 /// Ask fontconfig for a face that covers the characters missing from the
 /// system body font. A charset pattern lets fontconfig choose the locale's
-/// normal fallback (e.g. Noto Sans CJK for Chinese) rather than a mono font.
-fn fallback_font_file(missing: &str) -> Option<File> {
+/// normal fallback (e.g. Noto Sans CJK SC for Chinese) rather than a mono font.
+fn fallback_font(missing: &str) -> Option<LoadedFont> {
     let charset = missing
         .chars()
         .take(16)
         .map(|c| format!("{:x}", u32::from(c)))
         .collect::<Vec<_>>()
         .join(" ");
-    font_file_for_pattern(&format!(":charset={charset}"))
+    let (file, index) = font_file_for_pattern(&format!(":charset={charset}"))?;
+    Some(LoadedFont {
+        mmap: mmap(&file)?,
+        index,
+        bold: false,
+    })
 }
 
 fn mmap(file: &File) -> Option<memmap2::Mmap> {

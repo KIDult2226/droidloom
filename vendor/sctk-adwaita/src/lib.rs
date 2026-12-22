@@ -936,7 +936,7 @@ fn draw_left_title(
 
     if let Some(text_pixmap) = text_pixmap {
         let text_h = text_pixmap.height() as f32;
-        let y = canvas_h / 2. - text_h / 2.;
+        let y = ((canvas_h - text_h) / 2.0).round();
         let text_x = text_x.round();
         let width = (limit_x - text_x).min(text_pixmap.width() as f32);
         if width <= 0.0 || text_x >= canvas_w {
