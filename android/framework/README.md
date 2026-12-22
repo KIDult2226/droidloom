@@ -132,6 +132,15 @@ Android down at 0 % or a critical battery level. The cell runs on the host's
 power and the host shuts down when its battery is empty; Android stopping first
 only took the user's apps away, as on a charger too slow to show as charging.
 
+`0014-droidloom-hdr-sdr-ratio.patch` publishes an HDR/SDR ratio for Droidloom
+host panels that advertise HDR through the composer but have no Android
+`DisplayDeviceConfig` nits table or ratio spline. It reports 1.0 with no HDR
+layers and updates through SurfaceFlinger's HDR layer-info listener when HDR
+content appears, bounded by the panel peak over the 203-nit SDR reference from
+`HdrCapabilities.getDesiredMaxLuminance()`. `Display.isHdrSdrRatioAvailable()`,
+`Display.getHdrSdrRatio()` and `registerHdrSdrRatioChangedListener()` then work
+for apps such as Coolapk's HDR test, including its runtime ratio update.
+
 `DroidloomCredential` gives Android user 0 a random 32-character password that
 nobody types. The lifecycle daemon keeps it beside the cell's storage on the
 host, readable by root alone, and gives it to system_server at each start

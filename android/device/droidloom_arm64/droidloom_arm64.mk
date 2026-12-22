@@ -113,6 +113,8 @@ PRODUCT_COPY_FILES += \
 # and keeps no transaction trace.
 # The base names a default ringtone and notification sound, but no alarm.
 PRODUCT_VENDOR_PROPERTIES += \
+    ro.surface_flinger.has_wide_color_display=true \
+    ro.surface_flinger.has_HDR_display=true \
     debug.graphics.game_default_frame_rate.disabled=true \
     ro.config.alarm_alert=Alarm_Classic.ogg \
     debug.graphics.angle.force_enable_angle_for_games=1 \

@@ -28,8 +28,29 @@ Captured on Lenovo Y900 13" (TB522FU / SM8750), Arch Linux ARM64, niri + Dux She
 - **Title bar hit-box fix** (`title_bar.rs`): only forward `update_wm_capabilities()` when capabilities actually change and force a relayout; `sctk-adwaita` otherwise rebuilds buttons with zero hit boxes on focus changes.
 - **CSD back button** (`title_bar.rs`, from `frame-back/title_bar_add.rs` / `back-button-v2.patch`): 32x32 logical hit area at the title bar's left edge (outside the 30px touch resize corner), separate shm subsurface, white chevron, paired press/release, drift/leave/cancel handling, multi-finger isolation, and focused-task only. Emits one evdev `KEY_BACK` (158) down/up pair; Android maps it to `KEYCODE_BACK`. Full `back_tests.rs` unit-test block is included.
 - **Touch routing** (`main.rs`, `touch-routing.patch`): second contacts during a back-button gesture are swallowed/cancelled instead of reaching Android; back-button touch moves/cancels are consumed.
-- **10-bit window formats** (`main.rs`, `ten-bit-format.patch`): prefer linear `ABGR2101010`/`XRGB2101010` over 8-bit for the presenter's published window target formats, with `preferred_window_format()` and unit test. Falls back to `ARGB8888`/`XRGB8888`.
+- **10-bit window formats** (`main.rs`, `ten-bit-format.patch`): prefer linear `ABGR2101010` over 8-bit for the presenter's published window target formats, with `preferred_window_format()` and unit test. `XRGB2101010` is not offered because it has no renderable SurfaceFlinger format; falls back to `ARGB8888`/`XRGB8888`.
 - **Colour-space regression tests** (`colour.rs`, `presenter-colour-tests.patch`): SDR dataspaces never acquire an HDR transfer, and only PQ/HLG transfers are classified HDR.
+
+### 2a. HDR10 capability and HDR/SDR ratio
+
+- Product properties enable `ro.surface_flinger.has_wide_color_display=true` and
+  `ro.surface_flinger.has_HDR_display=true` in both DroidLoom products (the
+  tablet runtime `overrides/vendor/build.prop` carries the same values).
+- The composer reports `OutputType.HDR10` for display configurations when the
+  host EDID advertises HDR10, so `Display` modes carry `supportedHdrTypes=[2]`,
+  `supportedColorModes` includes the wide/HDR modes, and app configurations
+  receive `hdr widecg`.
+- `android/framework/0014-droidloom-hdr-sdr-ratio.patch` publishes
+  `Display.getHdrSdrRatio()` and its change listener: 1.0 with no HDR layers,
+  then updated from SurfaceFlinger's HDR layer-info listener (Coolapk's HDR
+  test layer requests ratio 5.0), capped by panel peak luminance over the
+  203-nit SDR reference.
+- SurfaceFlinger maps linear `AB30` composition targets to
+  `PIXEL_FORMAT_RGBA_1010102` (commit `203c290`) so 10-bit client composition
+  no longer fails with `BAD_VALUE` while Coolapk is in parallel view.
+- Verified on the tablet via Coolapk `设置 → 图片设置 → HDR检测 → 开始HDR测试`:
+  the page reports `HDR / Wide Color Gamut / HDR/SDR`, `HDR10`, ratio `5.0`,
+  shows the success message, and the HDR box draws `COOLAPK HDR`.
 
 ### 3. `debug.renderengine.backend=skiavkthreaded` was a regression — do not enable
 

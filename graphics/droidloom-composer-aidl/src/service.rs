@@ -1369,6 +1369,8 @@ where
         _max_frame_interval_ns: i32,
     ) -> binder::Result<Vec<DisplayConfiguration>> {
         let modes = display_modes(&self.session, display)?;
+        let color = display_color(&self.session, display_id(display)?)?;
+        let output_type = display_output_type(color.hdr_types);
         let width = i32::try_from(modes.configure.width)
             .map_err(|_| service_error(ErrorCode::BadConfig))?;
         let height = i32::try_from(modes.configure.height)
@@ -1386,7 +1388,7 @@ where
                     configGroup: CONFIG_GROUP,
                     vsyncPeriod: period_i32(rate_period(rate)?)?,
                     vrrConfig: None,
-                    hdrOutputType: OutputType::SDR,
+                    hdrOutputType: output_type,
                 })
             })
             .collect()
@@ -1554,6 +1556,18 @@ fn supported_hdr_types(color: DisplayColor) -> Vec<Hdr> {
     types
 }
 
+/// SurfaceFlinger only keeps HDR10 types for a mode whose HWC output type is
+/// HDR10 (and clears them for SDR). Report the host panel's HDR10 capability
+/// on the configuration so `Display.getMode().getSupportedHdrTypes()` and
+/// `Display.getHdrCapabilities()` agree with the HWC HDR capabilities.
+fn display_output_type(hdr_types: u32) -> OutputType {
+    if hdr_types & hdr_type::HDR10 != 0 {
+        OutputType::HDR10
+    } else {
+        OutputType::SDR
+    }
+}
+
 fn render_intents_for(mode: ColorMode) -> Vec<RenderIntent> {
     match mode {
         ColorMode::BT2100_PQ | ColorMode::BT2100_HLG => vec![
@@ -1597,7 +1611,11 @@ fn period_i32(nanos: u64) -> binder::Result<i32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{next_vsync_after, periods_compatible, phase_distance, ScheduledVsync};
+    use super::{
+        display_output_type, next_vsync_after, periods_compatible, phase_distance, OutputType,
+        ScheduledVsync,
+    };
+    use droidloom_denial_protocol::hdr_type;
 
     #[test]
     fn period_change_keeps_the_host_phase() {
@@ -1632,6 +1650,16 @@ mod tests {
         assert_eq!(phase_distance(110, 80, 10), 0);
         assert_eq!(phase_distance(107, 80, 10), 3);
         assert_eq!(phase_distance(108, 80, 10), 2);
+    }
+
+    #[test]
+    fn display_output_type_reports_hdr10_only_when_the_panel_has_it() {
+        assert_eq!(display_output_type(hdr_type::HDR10), OutputType::HDR10);
+        assert_eq!(
+            display_output_type(hdr_type::HDR10 | hdr_type::HLG),
+            OutputType::HDR10
+        );
+        assert_eq!(display_output_type(0), OutputType::SDR);
     }
 }
 
