@@ -12,6 +12,7 @@ pub const MAX_TEXT: usize = 1024 * 1024;
 pub const MAX_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_FILES: usize = 64;
 const MAX_FRAME: usize = 3 * MAX_TEXT + 65536;
+const MAX_PREVIEW: usize = 512 * 1024;
 const CHUNK: usize = 65536;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -21,7 +22,7 @@ pub struct Blob {
     pub name: String,
     pub size: u64,
 }
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Description {
     pub id: String,
@@ -34,6 +35,17 @@ pub struct Description {
     /// native Android DragEvent instead of a clipboard paste after import.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drag_task: Option<u64>,
+    /// Android task that started this drag, when it travels over the drag channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_task: Option<u64>,
+    /// Optional base64 PNG preview for the Wayland drag icon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+    /// Optional normalized (0..1) target-task drop position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drag_x: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drag_y: Option<f64>,
 }
 impl Description {
     pub fn validate(&self) -> io::Result<()> {
@@ -46,6 +58,14 @@ impl Description {
             || self.text.as_ref().is_some_and(|s| s.len() > MAX_TEXT)
             || self.html.as_ref().is_some_and(|s| s.len() > MAX_TEXT)
             || self.blobs.len() > MAX_FILES
+            || self.preview.as_ref().is_some_and(|s| {
+                s.len() > MAX_PREVIEW
+                    || !s
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+            })
+            || self.drag_x.is_some_and(|v| !v.is_finite())
+            || self.drag_y.is_some_and(|v| !v.is_finite())
         {
             return Err(invalid());
         }
@@ -80,6 +100,11 @@ pub enum Message {
     Begin { clip: Description },
     End { id: String },
     Ack { id: String },
+    DragResult { id: String, accepted: bool },
+    TargetHover { id: String, task: u64, x: f64, y: f64 },
+    TargetLeave { id: String },
+    TargetDrop { id: String, task: u64, x: f64, y: f64 },
+    SourceCancel { id: String },
 }
 pub enum Received {
     Message(Message),

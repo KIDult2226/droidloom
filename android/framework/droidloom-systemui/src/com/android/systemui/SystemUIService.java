@@ -18,6 +18,7 @@ public class SystemUIService extends Service {
     private com.android.systemui.notifications.NotificationBridge notifications;
     private com.android.systemui.media.MediaBridge media;
     private com.android.systemui.clipboard.ClipboardBridge clipboard;
+    private com.android.systemui.clipboard.DragBridge drag;
     private com.android.systemui.wifi.WifiProvisioning wifi;
     private com.android.systemui.links.HostBrowser browser;
     private com.android.systemui.levels.HostVolume volume;
@@ -35,6 +36,8 @@ public class SystemUIService extends Service {
         }
         clipboard = new com.android.systemui.clipboard.ClipboardBridge(this);
         clipboard.start();
+        drag = new com.android.systemui.clipboard.DragBridge(this);
+        drag.start();
         notifications = new com.android.systemui.notifications.NotificationBridge(this);
         notifications.start();
         media = new com.android.systemui.media.MediaBridge(this);
@@ -58,6 +61,7 @@ public class SystemUIService extends Service {
     }
     @Override public void onDestroy() {
         if (clipboard != null) clipboard.close();
+        if (drag != null) drag.close();
         if (notifications != null) notifications.close();
         if (media != null) media.close();
         if (wifi != null) wifi.close();
@@ -73,6 +77,7 @@ public class SystemUIService extends Service {
         out.println("statusBarRegistered=" + (callbacks != null));
         out.println("windows=0 timers=0 notificationRenderer=desktop-dbus");
         if (clipboard != null) clipboard.dump(out);
+        if (drag != null) drag.dump(out);
         if (notifications != null) notifications.dump(out);
         if (media != null) media.dump(out);
         if (volume != null) volume.dump(out);

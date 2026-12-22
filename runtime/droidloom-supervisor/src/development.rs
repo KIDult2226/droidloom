@@ -2041,6 +2041,7 @@ fn create_private_dev(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentErr
     // Android cell; droidloom.service restarts with the socket units.
     for name in [
         "clipboard",
+        "drag",
         "notifications",
         "media",
         "links",

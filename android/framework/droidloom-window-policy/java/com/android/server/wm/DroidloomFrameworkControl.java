@@ -57,7 +57,9 @@ public final class DroidloomFrameworkControl {
             @Override public void onReceive(Context context, Intent intent) {
                 ClipData clip = intent.getParcelableExtra("clip", ClipData.class);
                 long task = intent.getLongExtra("task", -1);
-                if (clip != null && task > 0) backend.dispatchHostDrag(task, clip);
+                float x = intent.getFloatExtra("x", -1f);
+                float y = intent.getFloatExtra("y", -1f);
+                if (clip != null && task > 0) backend.dispatchHostDrag(task, clip, x, y);
             }
         }, hostDrag, android.Manifest.permission.STATUS_BAR_SERVICE, null,
                 Context.RECEIVER_EXPORTED);

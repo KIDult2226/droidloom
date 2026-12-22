@@ -21,6 +21,13 @@ use wayland_protocols_wlr::data_control::v1::client::{
 
 #[derive(Clone, Default)]
 pub struct OfferData(pub Arc<Mutex<Vec<String>>>);
+
+/// User data for a Wayland drag source created for an Android drag.
+#[derive(Clone)]
+pub struct DragSourceData {
+    pub id: String,
+    pub clip: Arc<Clip>,
+}
 #[derive(Clone)]
 pub enum Offer {
     Core(wl_data_offer::WlDataOffer),
@@ -130,6 +137,36 @@ impl Backend {
             }
         }
     }
+    /// Start a core Wayland drag-and-drop source on the seat's data device.
+    /// The caller owns the returned source and must destroy it after the drag.
+    pub fn start_drag(
+        &self,
+        id: String,
+        clip: Arc<Clip>,
+        origin: &wayland_client::protocol::wl_surface::WlSurface,
+        icon: Option<&wayland_client::protocol::wl_surface::WlSurface>,
+        serial: u32,
+        qh: &QueueHandle<App>,
+    ) -> Option<wl_data_source::WlDataSource> {
+        let manager = self.core.as_ref()?;
+        let device = self.core_device.as_ref()?;
+        let source = manager.create_data_source(
+            qh,
+            DragSourceData {
+                id,
+                clip: clip.clone(),
+            },
+        );
+        for mime in super::drag_mimes(&clip) {
+            source.offer(mime);
+        }
+        if source.version() >= 3 {
+            source.set_actions(wl_data_device_manager::DndAction::Copy);
+        }
+        device.start_drag(Some(&source), origin, icon, serial);
+        Some(source)
+    }
+
     pub fn publish(
         &self,
         clip: Arc<Clip>,
@@ -236,6 +273,33 @@ source_dispatch!(
     ws::Event::Send,
     ws::Event::Cancelled
 );
+impl Dispatch<wl_data_source::WlDataSource, DragSourceData> for App {
+    fn event(
+        state: &mut Self,
+        source: &wl_data_source::WlDataSource,
+        event: wl_data_source::Event,
+        data: &DragSourceData,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_source::Event::Send { mime_type, fd } => {
+                state.clipboard.send_offer(data.clip.clone(), mime_type, fd);
+            }
+            wl_data_source::Event::Cancelled => {
+                if !state.clipboard.drag_source_finished(&data.id, false) {
+                    source.destroy();
+                }
+            }
+            wl_data_source::Event::DndFinished => {
+                if !state.clipboard.drag_source_finished(&data.id, true) {
+                    source.destroy();
+                }
+            }
+            _ => {}
+        }
+    }
+}
 impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
     fn event(
         state: &mut Self,
@@ -252,17 +316,21 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
             wl_data_device::Event::Enter {
                 serial,
                 surface,
+                x,
+                y,
                 id,
                 ..
             } => {
                 let target = state.task_for_surface(&surface);
-                let android_task = target
+                let (android_task, logical_size) = target
                     .and_then(|object| state.tasks.get(&object))
-                    .and_then(|task| task.android_task);
-                state.clipboard.dnd_enter(target, android_task, serial, id);
+                    .map_or((None, None), |task| (task.android_task, task.logical_size));
+                state
+                    .clipboard
+                    .dnd_enter(target, android_task, serial, id, x, y, logical_size);
             }
             wl_data_device::Event::Leave => state.clipboard.dnd_leave(),
-            wl_data_device::Event::Motion { .. } => {}
+            wl_data_device::Event::Motion { x, y, .. } => state.clipboard.dnd_motion(x, y),
             wl_data_device::Event::Drop => state.clipboard.dnd_drop(),
             _ => {}
         }

@@ -248,16 +248,22 @@ public final class ClipboardBridge implements AutoCloseable {
                 dragClip=clip;
             }
             imports++;ack(id);
-            if(dragTask>0&&dragClip!=null)dispatchHostDrag(dragClip,dragTask);
+            if(dragTask>0&&dragClip!=null){
+                float dragX=(float)data.description.optDouble("drag_x", Double.NaN);
+                float dragY=(float)data.description.optDouble("drag_y", Double.NaN);
+                dispatchHostDrag(dragClip,dragTask,dragX,dragY);
+            }
         }catch(Exception error){data.close();android.util.Log.w("DroidloomClipboard","Import failed: "+error.getClass().getSimpleName());close(client);}
     }
-    private void dispatchHostDrag(ClipData clip,long task){
+    private void dispatchHostDrag(ClipData clip,long task,float x,float y){
         try{
             Intent intent=new Intent(ACTION_HOST_DRAG);
             intent.setPackage("android");
             intent.addFlags(Intent.FLAG_RECEIVER_FOREGROUND);
             intent.putExtra("task",task);
             intent.putExtra("clip",clip);
+            intent.putExtra("x",x);
+            intent.putExtra("y",y);
             context.sendBroadcast(intent);
         }catch(Exception error){android.util.Log.w("DroidloomClipboard","Host drag dispatch failed: "+error.getClass().getSimpleName());}
     }

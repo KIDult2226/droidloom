@@ -49,6 +49,7 @@ final class DroidloomTaskBackend {
     private static final String TAG = "DroidloomTasks";
     private final ActivityTaskManagerService mService;
     private final Handler mWorker;
+    private final DroidloomDragBridge mDragBridge;
     // Accessed only under mService.mGlobalLock.
     private final IdentityHashMap<Task, Long> mIncarnations = new IdentityHashMap<>();
     // The task in front when each task was created, under mService.mGlobalLock.
@@ -141,6 +142,7 @@ final class DroidloomTaskBackend {
         HandlerThread thread = new HandlerThread(TAG);
         thread.start();
         mWorker = new Handler(thread.getLooper());
+        mDragBridge = new DroidloomDragBridge(service, service.mWindowManager);
         new DroidloomFrameworkControl(service, this);
         synchronized (service.mGlobalLock) {
             // The last one registered is asked first.
@@ -401,17 +403,36 @@ final class DroidloomTaskBackend {
 
     static final String HOST_DRAG_ACTION = "com.android.droidloom.action.HOST_DRAG";
 
+    boolean isHostDragWindow(IWindow window) {
+        return mDragBridge != null && mDragBridge.isHostDragWindow(window);
+    }
+
+
+    IBinder startHostDrag(int callerPid, int callerUid, IWindow window, int flags, float touchX,
+            float touchY, float thumbCenterX, float thumbCenterY, ClipData data) {
+        return mDragBridge == null ? null : mDragBridge.startHostDrag(callerPid, callerUid, window,
+                flags, touchX, touchY, thumbCenterX, thumbCenterY, data);
+    }
+
+    boolean handleDragDropResult(IWindow window, boolean consumed) {
+        return mDragBridge != null && mDragBridge.handleDropResult(window, consumed);
+    }
+
+    boolean cancelHostDrag(IBinder dragToken) {
+        return mDragBridge != null && mDragBridge.cancelHostDrag(dragToken);
+    }
+
     /**
      * Deliver a host drag-and-drop as a native Android DragEvent to the top
      * window of a task. The ClipData is owned by SystemUI; DragAndDropPermissions
      * grants the target URI read access when its OnDragListener requests it.
      */
-    void dispatchHostDrag(long taskId, ClipData data) {
+    void dispatchHostDrag(long taskId, ClipData data, float dropX, float dropY) {
         if (!ENABLED || taskId <= 0 || data == null) return;
-        mWorker.post(() -> dispatchHostDragOnWorker(taskId, data));
+        mWorker.post(() -> dispatchHostDragOnWorker(taskId, data, dropX, dropY));
     }
 
-    private void dispatchHostDragOnWorker(long taskId, ClipData data) {
+    private void dispatchHostDragOnWorker(long taskId, ClipData data, float dropX, float dropY) {
         final IWindow client;
         final String targetPackage;
         final int displayId;
@@ -432,8 +453,12 @@ final class DroidloomTaskBackend {
             displayId = window.getDisplayId();
             targetUser = UserHandle.getUserId(window.getOwningUid());
             final Rect bounds = task.getBounds();
-            x = Math.max(1f, bounds.width() / 2f);
-            y = Math.max(1f, bounds.height() / 2f);
+            final boolean hasPoint = Float.isFinite(dropX) && Float.isFinite(dropY)
+                    && dropX >= 0f && dropX <= 1f && dropY >= 0f && dropY <= 1f;
+            x = hasPoint ? dropX * Math.max(0, bounds.width() - 1)
+                    : Math.max(1f, bounds.width() / 2f);
+            y = hasPoint ? dropY * Math.max(0, bounds.height() - 1)
+                    : Math.max(1f, bounds.height() / 2f);
         }
         final int sourceUid;
         try {
