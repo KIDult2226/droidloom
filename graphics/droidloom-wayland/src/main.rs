@@ -10,6 +10,7 @@ mod content_threads;
 mod controllers;
 mod cpu_floor;
 mod density;
+mod display_color;
 mod exact_placement;
 mod fence_wakeup;
 mod frame_timeline;
@@ -54,8 +55,8 @@ use droidloom_denial_endpoint::{
 };
 use droidloom_denial_ipc::IpcError;
 use droidloom_denial_protocol::{
-    AcceptedWireFrame, BufferId, BufferMetadata, FormatModifier, FrameId, InputEvent, KeyAction,
-    PlaneMetadata, TaskObjectId, TouchAction, Transform, Visibility, presentation_flag,
+    AcceptedWireFrame, BufferId, BufferMetadata, DisplayColor, FormatModifier, FrameId, InputEvent,
+    KeyAction, PlaneMetadata, TaskObjectId, TouchAction, Transform, Visibility, presentation_flag,
 };
 use droidloom_syncobj::{SyncobjDevice, WaylandTimeline};
 use droidloom_window_policy::{LogicalSize, SessionMode, WindowPolicyPaths, WindowPolicyStore};
@@ -357,6 +358,8 @@ struct TaskWindow {
     system_insets_sent: Option<(u32, u32)>,
     /// The refresh rates last sent to Android (mHz, the user's first).
     refresh_rates_sent: Vec<u32>,
+    /// The output HDR and color capabilities last sent to Android.
+    display_color_sent: Option<DisplayColor>,
     /// The frame rate Android's display mode asks for on this object (mHz,
     /// zero for none). The bootstrap's applies to every task without one.
     frame_rate: u32,
@@ -666,6 +669,64 @@ impl App {
             .max_by_key(|(object, _)| self.task_refresh_millihz(**object))
             .map(|(_, task)| task.timeline.refresh_rates.clone())
             .unwrap_or_default()
+    }
+
+    fn largest_output_name(&self) -> Option<String> {
+        self.output_state
+            .outputs()
+            .filter_map(|output| self.output_state.info(&output))
+            .filter_map(|info| {
+                let mode = info
+                    .modes
+                    .iter()
+                    .find(|mode| mode.current)
+                    .or_else(|| info.modes.iter().find(|mode| mode.preferred))?;
+                let size = oriented_output_size(mode.dimensions, info.transform)?;
+                Some((size, info.name.clone()))
+            })
+            .max_by_key(|((width, height), _)| u64::from(*width) * u64::from(*height))
+            .and_then(|(_, name)| name)
+    }
+
+    fn task_display_color(&self, object: TaskObjectId) -> DisplayColor {
+        let selected = self.tasks.get(&object).and_then(|task| {
+            if task.headless() {
+                return None;
+            }
+            select_surface_output(
+                &task.entered_outputs,
+                task.presentation_output.as_ref(),
+                |output| self.output_state.info(output).map(|_| 0),
+            )
+            .and_then(|output| self.output_state.info(output))
+            .and_then(|info| info.name.clone())
+        });
+        let name = selected.or_else(|| self.largest_output_name());
+        display_color::for_connector(name.as_deref())
+    }
+
+    /// Tells Android the HDR and color capabilities of the output a task is
+    /// shown on, when they changed: before its configure so Android connects
+    /// the display with them.
+    fn update_task_display_color(&mut self, object: TaskObjectId) -> Result<(), PresenterError> {
+        let Some(task) = self.tasks.get(&object) else {
+            return Ok(());
+        };
+        if task.configure_serial == 0 || task.closing {
+            return Ok(());
+        }
+        let color = self.task_display_color(object);
+        if task.display_color_sent == Some(color) {
+            return Ok(());
+        }
+        self.endpoint
+            .as_ref()
+            .ok_or(PresenterError::Configuration("endpoint disappeared"))?
+            .send_display_color(object, &color)?;
+        if let Some(task) = self.tasks.get_mut(&object) {
+            task.display_color_sent = Some(color);
+        }
+        Ok(())
     }
 
     /// Tells Android, for each configured task, the rates its output
@@ -1012,6 +1073,7 @@ impl App {
 
     fn update_task_refresh(&mut self, object: TaskObjectId) -> Result<(), PresenterError> {
         self.update_task_density(object)?;
+        self.update_task_display_color(object)?;
         self.update_refresh_rates()?;
         let refresh = self.task_refresh_millihz(object);
         let task = self
@@ -1352,6 +1414,7 @@ impl App {
                 system_insets_logical: (0, 0),
                 system_insets_sent: None,
                 refresh_rates_sent: Vec::new(),
+                display_color_sent: None,
                 frame_rate: 0,
                 unmap_requested: false,
                 closing: false,
@@ -1472,6 +1535,7 @@ impl App {
             }
         }
         self.update_task_density(object)?;
+        self.update_task_display_color(object)?;
         self.update_task_keyboard_inset(object)?;
         self.update_task_system_insets(object)?;
         // Before the configure, so Android connects the display with them.
@@ -2459,6 +2523,7 @@ impl App {
                     .with_lazy_render_targets()
                     .with_scene_presentation()
                     .with_task_density()
+                    .with_display_color()
                     .with_task_parents()
                     .with_task_fullscreen();
                 // Android offers the output's rates as display modes only

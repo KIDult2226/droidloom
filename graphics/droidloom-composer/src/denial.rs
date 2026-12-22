@@ -114,6 +114,11 @@ pub enum AppliedDenialEvent {
         /// Whether the display modes Android sees changed.
         modes_changed: bool,
     },
+    /// The output's HDR and color capabilities changed.
+    DisplayColor {
+        /// Whether Android's display capabilities changed.
+        changed: bool,
+    },
     /// The task's density changed with the output it is on.
     Density {
         /// Dots per inch; 0 follows Android's display density.
@@ -463,6 +468,13 @@ impl DenialTaskBinding {
                     .set_refresh_rates(rates.clone());
                 Ok(AppliedDenialEvent::RefreshRates { modes_changed })
             }
+            DenialMessage::DisplayColor { color, .. } => {
+                let changed = session
+                    .windows_mut()
+                    .composer_for_display_mut(self.display)?
+                    .set_display_color(*color);
+                Ok(AppliedDenialEvent::DisplayColor { changed })
+            }
             DenialMessage::Insets {
                 left,
                 top,
@@ -553,6 +565,7 @@ fn message_object(message: &DenialMessage) -> Option<TaskObjectId> {
         | DenialMessage::Density { object, .. }
         | DenialMessage::KeyboardInset { object, .. }
         | DenialMessage::RefreshRates { object, .. }
+        | DenialMessage::DisplayColor { object, .. }
         | DenialMessage::Visibility { object, .. }
         | DenialMessage::Close { object }
         | DenialMessage::BufferReleased { object, .. }

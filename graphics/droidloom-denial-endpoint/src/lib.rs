@@ -16,7 +16,8 @@ use droidloom_denial_ipc::{
 };
 use droidloom_denial_protocol::{
     AcceptedWireFrame, AndroidDisplayId, AndroidMessage, AndroidTaskId, BufferId, BufferMetadata,
-    DenialMessage, DescriptorKind, FormatModifier, FrameId, InputEvent, MAX_BUFFERS_PER_TASK,
+    DenialMessage, DescriptorKind, DisplayColor, FormatModifier, FrameId, InputEvent,
+    MAX_BUFFERS_PER_TASK,
     MAX_DAMAGE_RECTS, MAX_TASK_OBJECTS, PROTOCOL_MAJOR, PROTOCOL_MINOR, ProtocolErrorCode,
     TaskObjectId, TaskPresentationState, TaskStateError, Visibility, capability,
 };
@@ -357,6 +358,7 @@ pub struct DenialEndpoint {
     task_fullscreen: bool,
     task_keyboard_inset: bool,
     refresh_rates: bool,
+    display_color: bool,
     tasks: BTreeMap<TaskObjectId, TaskEndpoint>,
 }
 
@@ -386,6 +388,7 @@ impl DenialEndpoint {
             task_fullscreen: false,
             task_keyboard_inset: false,
             refresh_rates: false,
+            display_color: false,
             tasks: BTreeMap::new(),
         }
     }
@@ -1016,6 +1019,34 @@ impl DenialEndpoint {
         Ok(())
     }
 
+    /// Opt in when the host reports the output's HDR and color capabilities.
+    pub fn with_display_color(mut self) -> Self {
+        self.display_color = true;
+        self
+    }
+
+    /// Reports `object`'s output HDR types, color modes, and luminance range.
+    /// Without negotiated display color this is a no-op.
+    ///
+    /// # Errors
+    ///
+    /// Rejects unknown tasks and propagates codec or socket failure.
+    pub fn send_display_color(
+        &self,
+        object: TaskObjectId,
+        color: &DisplayColor,
+    ) -> Result<(), EndpointError> {
+        if self.ready && self.display_color {
+            self.task(object)?;
+            self.socket
+                .send_denial(&DenialMessage::DisplayColor {
+                    object,
+                    color: *color,
+                })?;
+        }
+        Ok(())
+    }
+
     /// Opt in when the host gives each task its output's density.
     pub fn with_task_density(mut self) -> Self {
         self.task_density = true;
@@ -1190,10 +1221,13 @@ impl DenialEndpoint {
         self.task_fullscreen &= capabilities & capability::TASK_FULLSCREEN != 0;
         self.task_keyboard_inset &= capabilities & capability::TASK_KEYBOARD_INSET != 0;
         self.refresh_rates &= capabilities & capability::REFRESH_RATES != 0;
+        self.display_color &= capabilities & capability::DISPLAY_COLOR != 0;
         self.socket.send_denial(&DenialMessage::ServerHello {
             major: PROTOCOL_MAJOR,
-            minor: if self.refresh_rates {
+            minor: if self.display_color {
                 PROTOCOL_MINOR
+            } else if self.refresh_rates {
+                15
             } else if self.task_keyboard_inset {
                 14
             } else if self.task_fullscreen {
@@ -1261,6 +1295,11 @@ impl DenialEndpoint {
                 }
                 | if self.refresh_rates {
                     capability::REFRESH_RATES
+                } else {
+                    0
+                }
+                | if self.display_color {
+                    capability::DISPLAY_COLOR
                 } else {
                     0
                 }
@@ -1513,7 +1552,7 @@ mod tests {
 
     use droidloom_denial_ipc::{ProtocolSocket, SeqPacket};
     use droidloom_denial_protocol::{
-        AndroidDisplayId, AndroidMessage, AndroidTaskId, DenialMessage, PROTOCOL_MINOR,
+        AndroidDisplayId, AndroidMessage, AndroidTaskId, DenialMessage, DisplayColor, PROTOCOL_MINOR,
         TaskObjectId, capability,
     };
     use droidloom_syncobj::SyncobjDevice;
@@ -2181,7 +2220,7 @@ mod tests {
                 };
                 let supported = host && client;
                 assert_eq!(capabilities & capability::REFRESH_RATES != 0, supported);
-                assert_eq!(minor, if supported { PROTOCOL_MINOR } else { 6 });
+                assert_eq!(minor, if supported { 15 } else { 6 });
                 let object = TaskObjectId(1);
                 android
                     .send_android(
@@ -2207,6 +2246,62 @@ mod tests {
                             rates: vec![120_000, 60_000]
                         }
                     );
+                } else {
+                    assert_eq!(first, DenialMessage::DisplayPower { powered: true });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn display_color_flows_only_when_negotiated() {
+        for host in [false, true] {
+            for client in [false, true] {
+                let (android, mut endpoint) = pair();
+                if host {
+                    endpoint = endpoint.with_display_color();
+                }
+                android
+                    .send_android(
+                        &AndroidMessage::ClientHello {
+                            min_major: 1,
+                            max_major: 1,
+                            capabilities: capability::REQUIRED_V1
+                                | if client { capability::DISPLAY_COLOR } else { 0 },
+                        },
+                        &[],
+                    )
+                    .unwrap();
+                endpoint.receive_action().unwrap();
+                let DenialMessage::ServerHello {
+                    minor,
+                    capabilities,
+                    ..
+                } = android.receive_denial().unwrap().message
+                else {
+                    panic!("hello");
+                };
+                let supported = host && client;
+                assert_eq!(capabilities & capability::DISPLAY_COLOR != 0, supported);
+                assert_eq!(minor, if supported { PROTOCOL_MINOR } else { 6 });
+                let object = TaskObjectId(1);
+                android
+                    .send_android(
+                        &AndroidMessage::CreateTask {
+                            object,
+                            display: AndroidDisplayId(1),
+                            package: "org.example.app".into(),
+                        },
+                        &[],
+                    )
+                    .unwrap();
+                endpoint.receive_action().unwrap();
+                let color = DisplayColor::sdr();
+                endpoint.send_display_color(object, &color).unwrap();
+                endpoint.send_display_power(true).unwrap();
+                let first = android.receive_denial().unwrap().message;
+                if supported {
+                    assert_eq!(first, DenialMessage::DisplayColor { object, color });
                 } else {
                     assert_eq!(first, DenialMessage::DisplayPower { powered: true });
                 }

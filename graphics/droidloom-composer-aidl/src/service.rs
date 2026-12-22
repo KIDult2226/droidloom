@@ -59,6 +59,7 @@ use droidloom_composer::{
     hwc3::{ErrorCode, Session, MAX_BUFFER_SLOTS},
     DisplayId, LayerId, PowerMode, ReservedTaskWindowSpec, TaskId, TaskWindowSpec,
 };
+use droidloom_denial_protocol::{DisplayColor, color_mode, hdr_type};
 use droidloom_syncobj::frame_trace;
 use droidloom_syncobj::monotonic_deadline_after;
 use droidloom_transport::Configure;
@@ -1021,8 +1022,8 @@ where
     }
 
     fn getColorModes(&self, display: i64) -> binder::Result<Vec<ColorMode>> {
-        require_display(&self.session, display)?;
-        Ok(vec![ColorMode::NATIVE])
+        let display = require_display(&self.session, display)?;
+        Ok(supported_color_modes(display_color(&self.session, display)?))
     }
 
     fn getDataspaceSaturationMatrix(&self, _dataspace: Dataspace) -> binder::Result<Vec<f32>> {
@@ -1119,8 +1120,14 @@ where
     }
 
     fn getHdrCapabilities(&self, display: i64) -> binder::Result<HdrCapabilities> {
-        require_display(&self.session, display)?;
-        Ok(HdrCapabilities::default())
+        let display = require_display(&self.session, display)?;
+        let color = display_color(&self.session, display)?;
+        Ok(HdrCapabilities {
+            types: supported_hdr_types(color),
+            maxLuminance: color.max_luminance_millicd as f32 / 1000.0,
+            maxAverageLuminance: color.max_average_luminance_millicd as f32 / 1000.0,
+            minLuminance: color.min_luminance_microcd as f32 / 1_000_000.0,
+        })
     }
 
     fn getMaxVirtualDisplayCount(&self) -> binder::Result<i32> {
@@ -1128,8 +1135,9 @@ where
     }
 
     fn getPerFrameMetadataKeys(&self, display: i64) -> binder::Result<Vec<PerFrameMetadataKey>> {
-        require_display(&self.session, display)?;
-        Ok(Vec::new())
+        let display = require_display(&self.session, display)?;
+        let color = display_color(&self.session, display)?;
+        Ok(supported_metadata_keys(&supported_hdr_types(color)))
     }
 
     fn getReadbackBufferAttributes(
@@ -1149,11 +1157,11 @@ where
     }
 
     fn getRenderIntents(&self, display: i64, mode: ColorMode) -> binder::Result<Vec<RenderIntent>> {
-        require_display(&self.session, display)?;
-        if mode != ColorMode::NATIVE {
+        let display = require_display(&self.session, display)?;
+        if !supported_color_modes(display_color(&self.session, display)?).contains(&mode) {
             return Err(service_error(ErrorCode::BadParameter));
         }
-        Ok(vec![RenderIntent::COLORIMETRIC])
+        Ok(render_intents_for(mode))
     }
 
     fn getSupportedContentTypes(&self, display: i64) -> binder::Result<Vec<ContentType>> {
@@ -1256,8 +1264,10 @@ where
         mode: ColorMode,
         intent: RenderIntent,
     ) -> binder::Result<()> {
-        require_display(&self.session, display)?;
-        if mode == ColorMode::NATIVE && intent == RenderIntent::COLORIMETRIC {
+        let display = require_display(&self.session, display)?;
+        if supported_color_modes(display_color(&self.session, display)?).contains(&mode)
+            && render_intents_for(mode).contains(&intent)
+        {
             Ok(())
         } else {
             Err(service_error(ErrorCode::BadParameter))
@@ -1490,6 +1500,88 @@ fn display_modes_of(session: &SharedSession, display: DisplayId) -> binder::Resu
             .composer_for_display(display)
             .map_err(|_| service_error(ErrorCode::BadDisplay))?,
     )
+}
+
+fn display_color(session: &SharedSession, display: DisplayId) -> binder::Result<DisplayColor> {
+    lock(session)?
+        .windows()
+        .composer_for_display(display)
+        .map(|composer| composer.display_color())
+        .map_err(|_| service_error(ErrorCode::BadDisplay))
+}
+
+fn supported_color_modes(color: DisplayColor) -> Vec<ColorMode> {
+    let mut modes = Vec::new();
+    let bits = color.color_modes;
+    if bits & color_mode::NATIVE != 0 || bits == 0 {
+        modes.push(ColorMode::NATIVE);
+    }
+    if bits & color_mode::SRGB != 0 {
+        modes.push(ColorMode::SRGB);
+    }
+    if bits & color_mode::DISPLAY_P3 != 0 {
+        modes.push(ColorMode::DISPLAY_P3);
+    }
+    if bits & color_mode::BT2020 != 0 {
+        modes.push(ColorMode::BT2020);
+    }
+    if bits & color_mode::DISPLAY_BT2020 != 0 {
+        modes.push(ColorMode::DISPLAY_BT2020);
+    }
+    if bits & color_mode::BT2100_PQ != 0 {
+        modes.push(ColorMode::BT2100_PQ);
+    }
+    if bits & color_mode::BT2100_HLG != 0 {
+        modes.push(ColorMode::BT2100_HLG);
+    }
+    modes
+}
+
+fn supported_hdr_types(color: DisplayColor) -> Vec<Hdr> {
+    let mut types = Vec::new();
+    if color.hdr_types & hdr_type::DOLBY_VISION != 0 {
+        types.push(Hdr::DOLBY_VISION);
+    }
+    if color.hdr_types & hdr_type::HDR10 != 0 {
+        types.push(Hdr::HDR10);
+    }
+    if color.hdr_types & hdr_type::HLG != 0 {
+        types.push(Hdr::HLG);
+    }
+    if color.hdr_types & hdr_type::HDR10_PLUS != 0 {
+        types.push(Hdr::HDR10_PLUS);
+    }
+    types
+}
+
+fn render_intents_for(mode: ColorMode) -> Vec<RenderIntent> {
+    match mode {
+        ColorMode::BT2100_PQ | ColorMode::BT2100_HLG => vec![
+            RenderIntent::TONE_MAP_COLORIMETRIC,
+            RenderIntent::TONE_MAP_ENHANCE,
+        ],
+        _ => vec![RenderIntent::COLORIMETRIC],
+    }
+}
+
+fn supported_metadata_keys(types: &[Hdr]) -> Vec<PerFrameMetadataKey> {
+    if types.is_empty() {
+        return Vec::new();
+    }
+    vec![
+        PerFrameMetadataKey::DISPLAY_RED_PRIMARY_X,
+        PerFrameMetadataKey::DISPLAY_RED_PRIMARY_Y,
+        PerFrameMetadataKey::DISPLAY_GREEN_PRIMARY_X,
+        PerFrameMetadataKey::DISPLAY_GREEN_PRIMARY_Y,
+        PerFrameMetadataKey::DISPLAY_BLUE_PRIMARY_X,
+        PerFrameMetadataKey::DISPLAY_BLUE_PRIMARY_Y,
+        PerFrameMetadataKey::WHITE_POINT_X,
+        PerFrameMetadataKey::WHITE_POINT_Y,
+        PerFrameMetadataKey::MAX_LUMINANCE,
+        PerFrameMetadataKey::MIN_LUMINANCE,
+        PerFrameMetadataKey::MAX_CONTENT_LIGHT_LEVEL,
+        PerFrameMetadataKey::MAX_FRAME_AVERAGE_LIGHT_LEVEL,
+    ]
 }
 
 fn rate_period(millihz: u32) -> binder::Result<u64> {

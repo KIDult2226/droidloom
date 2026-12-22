@@ -1238,6 +1238,7 @@ fn task_object(message: &DenialMessage) -> Option<TaskObjectId> {
         | DenialMessage::Density { object, .. }
         | DenialMessage::KeyboardInset { object, .. }
         | DenialMessage::RefreshRates { object, .. }
+        | DenialMessage::DisplayColor { object, .. }
         | DenialMessage::Visibility { object, .. }
         | DenialMessage::Close { object }
         | DenialMessage::BufferReleased { object, .. }

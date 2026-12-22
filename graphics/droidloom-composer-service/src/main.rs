@@ -188,7 +188,8 @@ fn handshake(socket: &ProtocolSocket) -> Result<u64, String> {
                     | capability::TASK_PARENTS
                     | capability::TASK_FULLSCREEN
                     | capability::TASK_KEYBOARD_INSET
-                    | capability::REFRESH_RATES,
+                    | capability::REFRESH_RATES
+                    | capability::DISPLAY_COLOR,
             },
             &[],
         )
@@ -413,6 +414,18 @@ fn dispatch_event(
                     .map_err(|error| format!("refresh task display modes: {error:?}"))?;
             }
         }
+        AppliedDenialEvent::DisplayColor { changed } => {
+            if changed
+                && !coordinator.is_direct_task(object)
+                && lifecycle
+                    .is_connected(display)
+                    .map_err(|error| format!("query hotplug state: {error:?}"))?
+            {
+                lifecycle
+                    .refresh(display, true)
+                    .map_err(|error| format!("refresh task display color: {error:?}"))?;
+            }
+        }
         AppliedDenialEvent::Density { dpi } => {
             if coordinator.is_direct_task(object) {
                 // Queued before the configure's resize, so Android lays the
@@ -513,6 +526,7 @@ fn task_object(message: &DenialMessage) -> Option<TaskObjectId> {
         | DenialMessage::Density { object, .. }
         | DenialMessage::KeyboardInset { object, .. }
         | DenialMessage::RefreshRates { object, .. }
+        | DenialMessage::DisplayColor { object, .. }
         | DenialMessage::Visibility { object, .. }
         | DenialMessage::Close { object }
         | DenialMessage::BufferReleased { object, .. }
