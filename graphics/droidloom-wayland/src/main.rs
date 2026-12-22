@@ -2753,6 +2753,7 @@ impl App {
             }
         }
         self.clear_contacts();
+        self.clipboard.clear_drag_serial();
     }
 
     /// Nanoseconds for an event of `device` with the compositor's `millis`,
@@ -4279,7 +4280,11 @@ impl PointerHandler for App {
             }
             let object = self.task_for_surface(&event.surface);
             match event.kind {
-                PointerEventKind::Press { button, time, .. } if button == LEFT_BUTTON => {
+                PointerEventKind::Press {
+                    button,
+                    time,
+                    serial,
+                } if button == LEFT_BUTTON => {
                     if self.pointer_contact.is_some() {
                         self.retire_contacts(None);
                     }
@@ -4297,7 +4302,10 @@ impl PointerHandler for App {
                             });
                     match sent {
                         Err(error) => self.fail(&error),
-                        Ok(true) => self.pointer_contact = Some(contact),
+                        Ok(true) => {
+                            self.clipboard.drag_serial(serial);
+                            self.pointer_contact = Some(contact);
+                        }
                         Ok(false) => {}
                     }
                 }
@@ -4329,6 +4337,9 @@ impl PointerHandler for App {
                     let Some(mut contact) = self.pointer_contact.take() else {
                         continue;
                     };
+                    if self.touch_contacts.is_empty() {
+                        self.clipboard.clear_drag_serial();
+                    }
                     if object == Some(contact.object) {
                         contact.position_fixed =
                             self.fixed_position(contact.object, event.position);
@@ -4445,6 +4456,7 @@ impl TouchHandler for App {
             Err(error) => self.fail(&error),
             Ok(true) => {
                 self.touch_contacts.insert(id, contact);
+                self.clipboard.drag_serial(_serial);
             }
             Ok(false) => {}
         }
@@ -4477,6 +4489,9 @@ impl TouchHandler for App {
         let Some(contact) = self.touch_contacts.remove(&id) else {
             return;
         };
+        if self.touch_contacts.is_empty() && self.pointer_contact.is_none() {
+            self.clipboard.clear_drag_serial();
+        }
         // wl_touch.up carries no coordinates. Android still needs the last
         // position; substituting (0, 0) turns a button tap into a release outside it.
         if let Err(error) = self
@@ -4810,6 +4825,24 @@ fn run_presenter_loop(
         app.pump_text_input();
         app.clipboard.pump(&qh);
         app.service_widgets(&qh)?;
+        while let Some(pending) = app.clipboard.take_pending_drag() {
+            let object = app.tasks.iter().find_map(|(object, task)| {
+                (task.android_task == Some(pending.source_task) && !task.closing)
+                    .then_some(*object)
+            });
+            let surface = object
+                .and_then(|object| app.tasks.get(&object))
+                .and_then(TaskWindow::surface)
+                .cloned();
+            let Some(surface) = surface else {
+                app.clipboard.reject_drag(&pending.clip.description.id);
+                continue;
+            };
+            let compositor = &app.compositor;
+            let shm = &app.shm;
+            app.clipboard
+                .start_drag_source(pending, &surface, &qh, compositor, shm);
+        }
         if let Some(object) = app.clipboard.take_paste_target() {
             if let Err(error) = app.paste_after_drop(object) {
                 eprintln!("Droidloom drag-and-drop paste: {error}");

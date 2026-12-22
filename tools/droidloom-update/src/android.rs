@@ -623,6 +623,10 @@ const PATCHES: &[(&str, &str)] = &[
         "frameworks/base",
         "android/framework/0020-droidloom-hdr-sdr-ratio.patch",
     ),
+    (
+        "frameworks/base",
+        "android/framework/0021-droidloom-drag-bridge.patch",
+    ),
 ];
 #[derive(Serialize, Deserialize)]
 struct Original {

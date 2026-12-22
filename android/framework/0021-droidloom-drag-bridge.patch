@@ -1,0 +1,54 @@
+--- a/services/core/java/com/android/server/wm/DragDropController.java
++++ b/services/core/java/com/android/server/wm/DragDropController.java
+@@ -168,6 +168,25 @@
+                     + touchY + ") thumb center(" + thumbCenterX + "," + thumbCenterY + ")");
+         }
+ 
++        if (DroidloomTaskBackend.ENABLED) {
++            final DroidloomTaskBackend backend = mService.mAtmService.mDroidloomTasks;
++            if (backend != null
++                    && (flags & (View.DRAG_FLAG_GLOBAL
++                            | View.DRAG_FLAG_GLOBAL_SAME_APPLICATION)) != 0
++                    && backend.isHostDragWindow(window)) {
++                final IBinder token = backend.startHostDrag(callerPid, callerUid, window, flags,
++                        touchX, touchY, thumbCenterX, thumbCenterY, data);
++                if (surface != null) {
++                    try (final SurfaceControl.Transaction transaction =
++                            mService.mTransactionFactory.get()) {
++                        transaction.remove(surface);
++                        transaction.apply();
++                    }
++                }
++                return token;
++            }
++        }
++
+         final IBinder dragToken = new Binder();
+         final boolean callbackResult = mCallback.get().prePerformDrag(window, dragToken,
+                 touchSource, touchX, touchY, thumbCenterX, thumbCenterY, data);
+@@ -321,6 +340,14 @@
+             Slog.d(TAG_WM, "Drop result=" + consumed + " reported by " + token);
+         }
+ 
++        if (DroidloomTaskBackend.ENABLED) {
++            final DroidloomTaskBackend backend = mService.mAtmService.mDroidloomTasks;
++            if (backend != null && backend.handleDragDropResult(window, consumed)) {
++                mCallback.get().preReportDropResult(window, consumed);
++                mCallback.get().postReportDropResult();
++                return;
++            }
++        }
+         mCallback.get().preReportDropResult(window, consumed);
+         try {
+             synchronized (mService.mGlobalLock) {
+@@ -466,6 +493,10 @@
+             Slog.d(TAG_WM, "cancelDragAndDrop");
+         }
+ 
++        if (DroidloomTaskBackend.ENABLED) {
++            final DroidloomTaskBackend backend = mService.mAtmService.mDroidloomTasks;
++            if (backend != null && backend.cancelHostDrag(dragToken)) return;
++        }
+         mCallback.get().preCancelDragAndDrop(dragToken);
+         try {
+             synchronized (mService.mGlobalLock) {

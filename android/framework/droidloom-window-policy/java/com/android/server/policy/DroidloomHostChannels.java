@@ -94,6 +94,7 @@ final class DroidloomHostChannels {
                 else if (channel == 8 && uid == systemui) name = "push";
                 else if (channel == 9 && uid == systemui) name = "widgets";
                 else if (channel == 10 && uid == contacts) name = "contacts";
+                else if (channel == 11 && uid == systemui) name = "drag";
                 else continue;
                 String path = "/dev/socket/droidloom-framework-host/" + name;
                 // The device brokers and widget bridge keep record boundaries; the presenter streams.
