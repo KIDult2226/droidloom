@@ -20,7 +20,7 @@ pub const MAGIC: [u8; 4] = *b"DLOM";
 /// Protocol major implemented by this crate.
 pub const PROTOCOL_MAJOR: u16 = 1;
 /// Protocol minor implemented by this crate.
-pub const PROTOCOL_MINOR: u16 = 15;
+pub const PROTOCOL_MINOR: u16 = 16;
 /// Wire version retained by existing records, including initial negotiation.
 pub const BASE_PROTOCOL_MINOR: u16 = 3;
 /// Wire version introducing task activation.
@@ -89,6 +89,9 @@ pub mod capability {
     /// The host names the refresh rates a task's output switches between
     /// without a modeset, and follows the task's `SetFrameRate`.
     pub const REFRESH_RATES: u64 = 1 << 19;
+    /// The host reports the HDR types, color modes, and luminance range of
+    /// the output a task is shown on.
+    pub const DISPLAY_COLOR: u64 = 1 << 20;
 
     /// Capabilities required for every protocol-v1 session.
     pub const REQUIRED_V1: u64 = TASK_WINDOWS
@@ -99,6 +102,70 @@ pub mod capability {
         | HOST_RENDER_TARGETS
         | DROIDLOOM_COMPOSITION
         | DISPLAY_POWER;
+}
+
+/// HDR types advertised by a host display.
+pub mod hdr_type {
+    /// Dolby Vision.
+    pub const DOLBY_VISION: u32 = 1 << 0;
+    /// HDR10 (SMPTE ST 2084 with static metadata).
+    pub const HDR10: u32 = 1 << 1;
+    /// Hybrid Log-Gamma.
+    pub const HLG: u32 = 1 << 2;
+    /// HDR10+.
+    pub const HDR10_PLUS: u32 = 1 << 3;
+    /// All HDR bits understood by this protocol version.
+    pub const KNOWN: u32 = DOLBY_VISION | HDR10 | HLG | HDR10_PLUS;
+}
+
+/// Color modes advertised by a host display.
+pub mod color_mode {
+    /// Native display gamut and transfer function.
+    pub const NATIVE: u32 = 1 << 0;
+    /// sRGB.
+    pub const SRGB: u32 = 1 << 1;
+    /// Display P3 (DCI-P3 primaries with D65 white and sRGB transfer).
+    pub const DISPLAY_P3: u32 = 1 << 2;
+    /// BT.2020 primaries with BT.2020 transfer.
+    pub const BT2020: u32 = 1 << 3;
+    /// BT.2100 with Perceptual Quantizer transfer.
+    pub const BT2100_PQ: u32 = 1 << 4;
+    /// BT.2100 with Hybrid Log-Gamma transfer.
+    pub const BT2100_HLG: u32 = 1 << 5;
+    /// BT.2020 primaries with sRGB transfer.
+    pub const DISPLAY_BT2020: u32 = 1 << 6;
+    /// All color-mode bits understood by this protocol version.
+    pub const KNOWN: u32 =
+        NATIVE | SRGB | DISPLAY_P3 | BT2020 | BT2100_PQ | BT2100_HLG | DISPLAY_BT2020;
+}
+
+/// HDR and color capabilities advertised for a task's host output.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DisplayColor {
+    /// Bitmask of supported HDR types from [`hdr_type`].
+    pub hdr_types: u32,
+    /// Bitmask of supported color modes from [`color_mode`].
+    pub color_modes: u32,
+    /// Desired content maximum luminance in 0.001 cd/m².
+    pub max_luminance_millicd: u32,
+    /// Desired content maximum frame-average luminance in 0.001 cd/m².
+    pub max_average_luminance_millicd: u32,
+    /// Desired content minimum luminance in 0.000001 cd/m².
+    pub min_luminance_microcd: u32,
+}
+
+impl DisplayColor {
+    /// SDR display with native and sRGB color modes.
+    #[must_use]
+    pub const fn sdr() -> Self {
+        Self {
+            hdr_types: 0,
+            color_modes: color_mode::NATIVE | color_mode::SRGB,
+            max_luminance_millicd: 0,
+            max_average_luminance_millicd: 0,
+            min_luminance_microcd: 0,
+        }
+    }
 }
 
 /// Per-connection object naming one native Denial task window.
@@ -410,6 +477,13 @@ pub enum DenialMessage {
         object: TaskObjectId,
         /// Rates in millihertz.
         rates: Vec<u32>,
+    },
+    /// HDR and color capabilities of the output the task is shown on.
+    DisplayColor {
+        /// Task whose output this describes.
+        object: TaskObjectId,
+        /// Capabilities and luminance range.
+        color: DisplayColor,
     },
     /// How much of the task the host's own bars cover: the status bar at the
     /// top, the home indicator at the bottom. A task never told has none.
@@ -1310,6 +1384,7 @@ const OP_FRAME_GRANT: u16 = 0x8011;
 const OP_DENSITY: u16 = 0x8012;
 const OP_KEYBOARD_INSET: u16 = 0x8013;
 const OP_REFRESH_RATES: u16 = 0x8014;
+const OP_DISPLAY_COLOR: u16 = 0x8015;
 
 /// Encode one Android-to-Denial message.
 ///
@@ -1948,6 +2023,15 @@ pub fn encode_denial(message: &DenialMessage) -> Result<EncodedPacket, WireError
             }
             (OP_REFRESH_RATES, valid_object(*object)?)
         }
+        DenialMessage::DisplayColor { object, color } => {
+            validate_display_color(*color)?;
+            payload.u32(color.hdr_types);
+            payload.u32(color.color_modes);
+            payload.u32(color.max_luminance_millicd);
+            payload.u32(color.max_average_luminance_millicd);
+            payload.u32(color.min_luminance_microcd);
+            (OP_DISPLAY_COLOR, valid_object(*object)?)
+        }
         DenialMessage::Insets {
             object,
             left,
@@ -2240,6 +2324,18 @@ pub fn decode_denial(
             }
             DenialMessage::RefreshRates { object, rates }
         }
+        OP_DISPLAY_COLOR => {
+            valid_object(object)?;
+            let color = DisplayColor {
+                hdr_types: payload.u32()?,
+                color_modes: payload.u32()?,
+                max_luminance_millicd: payload.u32()?,
+                max_average_luminance_millicd: payload.u32()?,
+                min_luminance_microcd: payload.u32()?,
+            };
+            validate_display_color(color)?;
+            DenialMessage::DisplayColor { object, color }
+        }
         OP_INSETS => {
             valid_object(object)?;
             DenialMessage::Insets {
@@ -2508,6 +2604,7 @@ fn finish_packet(
         OP_SET_FULLSCREEN => 13,
         OP_KEYBOARD_INSET => 14,
         OP_REFRESH_RATES => 15,
+        OP_DISPLAY_COLOR => 16,
         _ => BASE_PROTOCOL_MINOR,
     };
     bytes.extend_from_slice(&minor.to_le_bytes());
@@ -2808,6 +2905,40 @@ fn validate_server_hello(
     {
         return Err(WireError::Limit {
             field: "damage rectangles",
+        });
+    }
+    Ok(())
+}
+
+fn validate_display_color(color: DisplayColor) -> Result<(), WireError> {
+    if color.hdr_types & !hdr_type::KNOWN != 0 {
+        return Err(WireError::InvalidEnum {
+            field: "HDR types",
+            value: u64::from(color.hdr_types),
+        });
+    }
+    if color.color_modes & !color_mode::KNOWN != 0 || color.color_modes & color_mode::NATIVE == 0 {
+        return Err(WireError::InvalidEnum {
+            field: "color modes",
+            value: u64::from(color.color_modes),
+        });
+    }
+    let maximum = 1_000_000_000;
+    if color.max_luminance_millicd > maximum
+        || color.max_average_luminance_millicd > maximum
+        || color.min_luminance_microcd > maximum
+    {
+        return Err(WireError::Limit {
+            field: "display color luminance",
+        });
+    }
+    if color.max_average_luminance_millicd > color.max_luminance_millicd
+        || (color.max_luminance_millicd != 0
+            && u64::from(color.min_luminance_microcd)
+                > u64::from(color.max_luminance_millicd) * 1000)
+    {
+        return Err(WireError::Limit {
+            field: "display color luminance",
         });
     }
     Ok(())
@@ -3216,6 +3347,20 @@ mod tests {
             DenialMessage::RefreshRates {
                 object: OBJECT,
                 rates: vec![120_000, 90_000, 60_000],
+            },
+            DenialMessage::DisplayColor {
+                object: OBJECT,
+                color: DisplayColor {
+                    hdr_types: hdr_type::HDR10,
+                    color_modes: color_mode::NATIVE
+                        | color_mode::SRGB
+                        | color_mode::DISPLAY_P3
+                        | color_mode::BT2020
+                        | color_mode::BT2100_PQ,
+                    max_luminance_millicd: 1_207_332,
+                    max_average_luminance_millicd: 603_666,
+                    min_luminance_microcd: 89_810,
+                },
             },
             DenialMessage::Insets {
                 object: OBJECT,

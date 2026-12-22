@@ -11,6 +11,7 @@
 
 use std::collections::BTreeMap;
 
+use droidloom_denial_protocol::DisplayColor;
 use droidloom_transport::{
     AcceptedFrame, BufferMetadata, Configure, Damage, FormatModifier, FrameId, PresentationState,
     ReleasedFrame, TransportError,
@@ -258,6 +259,8 @@ pub struct Composer {
     refresh_rates: Vec<u32>,
     /// The mode Android chose (mHz), while it is one of `modes`.
     chosen_rate: Option<u32>,
+    /// HDR and color capabilities reported for the host output.
+    display_color: DisplayColor,
 }
 
 #[derive(Debug)]
@@ -586,7 +589,24 @@ impl Composer {
             last_presentation_nanos: None,
             refresh_rates: Vec::new(),
             chosen_rate: None,
+            display_color: DisplayColor::sdr(),
         }
+    }
+
+    /// HDR and color capabilities of the output this display is shown on.
+    #[must_use]
+    pub const fn display_color(&self) -> DisplayColor {
+        self.display_color
+    }
+
+    /// Record the output's HDR and color capabilities. Whether Android's
+    /// display capabilities changed.
+    pub fn set_display_color(&mut self, color: DisplayColor) -> bool {
+        if self.display_color == color {
+            return false;
+        }
+        self.display_color = color;
+        true
     }
 
     /// Record the rates the host output switches between. Whether the modes
