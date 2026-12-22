@@ -172,6 +172,16 @@ impl Activation {
         self.sign(&token);
         token.commit();
     }
+    /// Opens a file shared from Android with the host's desktop handlers.
+    pub(super) fn open_file(&self, qh: &QueueHandle<App>, request: crate::host_open::Request) {
+        let Some(manager) = &self.manager else {
+            crate::host_open::open(request, None);
+            return;
+        };
+        let token = manager.get_activation_token(qh, HostFile(request));
+        self.sign(&token);
+        token.commit();
+    }
     pub(super) fn mapped(&mut self, object: TaskObjectId, surface: &WlSurface) {
         if let Some(token) = self.tokens.mapped(object)
             && let Some(manager) = &self.manager
@@ -214,6 +224,25 @@ impl Dispatch<XdgActivationTokenV1, HostLink> for App {
         if let xdg_activation_token_v1::Event::Done { token } = event {
             proxy.destroy();
             crate::links::open(link.0.clone(), Some(token));
+        }
+    }
+}
+
+/// A host-shared file waiting for activation.
+struct HostFile(crate::host_open::Request);
+
+impl Dispatch<XdgActivationTokenV1, HostFile> for App {
+    fn event(
+        _state: &mut Self,
+        proxy: &XdgActivationTokenV1,
+        event: xdg_activation_token_v1::Event,
+        file: &HostFile,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_activation_token_v1::Event::Done { token } = event {
+            proxy.destroy();
+            crate::host_open::open(file.0.clone(), Some(token));
         }
     }
 }

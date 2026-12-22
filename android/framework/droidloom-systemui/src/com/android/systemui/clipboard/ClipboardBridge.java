@@ -5,6 +5,7 @@ import android.content.ClipData;
 import android.content.ClipDescription;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.Intent;
 import android.database.Cursor;
 import com.android.droidloom.runtime.HostChannel;
 import android.net.Uri;
@@ -22,9 +23,10 @@ import java.util.UUID;
 
 /** Event-driven clipboard adapter; all content I/O runs away from main/Binder threads. */
 public final class ClipboardBridge implements AutoCloseable {
-    private static final int ABI=1, MAX_TEXT=1024*1024, MAX_FRAME=3*MAX_TEXT+65536;
+    private static final int ABI=2, MAX_TEXT=1024*1024, MAX_FRAME=3*MAX_TEXT+65536;
     private static final long MAX_BYTES=256L*1024*1024;
     private static final String ORIGIN="com.android.droidloom.clipboard.origin";
+    private static final String ACTION_HOST_DRAG="com.android.droidloom.action.HOST_DRAG";
     private final Context context;
     private final ClipboardManager clipboard;
     private final Handler main=new Handler(Looper.getMainLooper());
@@ -64,7 +66,7 @@ public final class ClipboardBridge implements AutoCloseable {
         synchronized(monitor){changed=true;monitor.notifyAll();}
     }
     public void dump(PrintWriter out){
-        out.println("DROIDLOOM_CLIPBOARD_ABI=1;");
+        out.println("DROIDLOOM_CLIPBOARD_ABI=2;");
         out.println("clipboardConnected="+(socket!=null)+" imports="+imports+" exports="+exports);
     }
     @Override public void close(){stopped=true;clipboard.removePrimaryClipChangedListener(listener);close(socket);synchronized(monitor){monitor.notifyAll();}}
@@ -230,6 +232,8 @@ public final class ClipboardBridge implements AutoCloseable {
             String html=data.description.isNull("html")?null:data.description.getString("html");
             if(html!=null && text==null)text=android.text.Html.fromHtml(html,android.text.Html.FROM_HTML_MODE_LEGACY).toString();
             JSONArray blobs=data.description.getJSONArray("blobs");
+            long dragTask=data.description.optLong("drag_task",0);
+            ClipData dragClip=null;
             if(text==null&&html==null&&blobs.length()==0){imported="clear";lastObserved=null;clipboard.clearPrimaryClip();ClipboardProvider.replace(null);data.close();}
             else{
                 ArrayList<String> mimes=new ArrayList<>();if(text!=null)mimes.add("text/plain");if(html!=null)mimes.add("text/html");
@@ -241,9 +245,21 @@ public final class ClipboardBridge implements AutoCloseable {
                 ClipData clip=new ClipData(description,item);
                 for(int i=1;i<blobs.length();i++)clip.addItem(new ClipData.Item(ClipboardProvider.uri(id,i)));
                 ClipboardProvider.replace(data);imported=id;lastObserved=null;clipboard.setPrimaryClip(clip);
+                dragClip=clip;
             }
             imports++;ack(id);
+            if(dragTask>0&&dragClip!=null)dispatchHostDrag(dragClip,dragTask);
         }catch(Exception error){data.close();android.util.Log.w("DroidloomClipboard","Import failed: "+error.getClass().getSimpleName());close(client);}
+    }
+    private void dispatchHostDrag(ClipData clip,long task){
+        try{
+            Intent intent=new Intent(ACTION_HOST_DRAG);
+            intent.setPackage("android");
+            intent.addFlags(Intent.FLAG_RECEIVER_FOREGROUND);
+            intent.putExtra("task",task);
+            intent.putExtra("clip",clip);
+            context.sendBroadcast(intent);
+        }catch(Exception error){android.util.Log.w("DroidloomClipboard","Host drag dispatch failed: "+error.getClass().getSimpleName());}
     }
     private void ack(String id)throws Exception{
         synchronized(monitor){if(controls.size()>=32)throw new IOException("Clipboard control overflow");controls.add(new JSONObject().put("type","ack").put("id",id));monitor.notifyAll();}

@@ -63,6 +63,10 @@ impl Pending {
         })
     }
 
+    pub fn has_pending(&self) -> bool {
+        self.size.is_some()
+    }
+
     pub fn cancel(&mut self) {
         self.size = None;
         self.remember = false;

@@ -102,7 +102,7 @@ struct View {
     surface: wl_surface::WlSurface,
     role: wl_subsurface::WlSubsurface,
     viewport: WpViewport,
-    alpha: WpAlphaModifierSurfaceV1,
+    alpha: Option<WpAlphaModifierSurfaceV1>,
     placement: Option<crate::exact_placement::DenialExactPlacementV1>,
     sync: Option<WpLinuxDrmSyncobjSurfaceV1>,
     content: Option<Content>,
@@ -193,7 +193,7 @@ impl View {
             }
             self.surface.set_opaque_region(None);
             self.geometry = None;
-            self.colour.clear_representation();
+            self.colour.hide();
             self.surface.attach(Some(clear), 0, 0);
             self.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
             self.surface.commit();
@@ -287,7 +287,9 @@ impl Drop for View {
         if let Some(sync) = self.sync.take() {
             sync.destroy();
         }
-        self.alpha.destroy();
+        if let Some(alpha) = self.alpha.take() {
+            alpha.destroy();
+        }
         if let Some(placement) = self.placement.take() {
             placement.destroy();
         }
@@ -1227,6 +1229,12 @@ fn covered_by_opaque_layer<'a>(
         })
 }
 
+// Without wp_alpha_modifier Wayland applies pixel alpha, but cannot multiply
+// the whole surface by another value. Never discard a non-unit multiplier.
+fn alpha_representable<'a>(has_modifier: bool, mut layers: impl Iterator<Item = &'a Layer>) -> bool {
+    has_modifier || layers.all(|l| l.alpha == u32::MAX)
+}
+
 /// Dark gray #0d1117 beneath the layers. SurfaceFlinger composes tasks over
 /// the same colour, so a gap reads as the window's background.
 const BACKING: u32 = 0x000d_1117;
@@ -1268,8 +1276,7 @@ fn carrier(
 impl App {
     fn layer_config(&self, object: TaskObjectId) -> Option<[u32; 6]> {
         let task = self.tasks.get(&object)?;
-        let enabled =
-            self.layer_globals.alpha.is_some() && task.accepts_present() && !task.suspended;
+        let enabled = task.accepts_present() && !task.suspended;
         // The grid submit_layer_scene checks edges against; none where the
         // compositor places layers on any task pixel.
         let (logical_width, logical_height) = if self.layer_globals.placement.is_some() {
@@ -1279,7 +1286,14 @@ impl App {
         };
         Some([
             if enabled {
-                wire::SUPPORTED | self.colour.capabilities()
+                // Keep the limited path on SF scene submissions; no delegated
+                // app frame lanes while the compositor lacks global alpha.
+                let supported = if self.layer_globals.alpha.is_some() {
+                    wire::SUPPORTED
+                } else {
+                    wire::SUPPORTED & !wire::FRAME_LANES
+                };
+                supported | self.colour.capabilities()
             } else {
                 wire::CONFIG_EVENTS
             },
@@ -2237,6 +2251,10 @@ impl App {
                 })
             });
         let colours_ready = stream.colours_ready(&self.colour);
+        let alpha_ready = alpha_representable(
+            self.layer_globals.alpha.is_some(),
+            stream.staged.layers().iter().map(|(l, _)| l),
+        );
         let refusal = if named_lane {
             Some("SurfaceFlinger named a lane's buffer")
         } else if !kept {
@@ -2245,8 +2263,8 @@ impl App {
             Some("colour descriptions pending")
         } else if stream.staged.failed() {
             Some("staging failed")
-        } else if self.layer_globals.alpha.is_none() {
-            Some("no alpha modifier")
+        } else if !alpha_ready {
+            Some("non-unit layer alpha requires alpha modifier")
         } else if !task.accepts_present() {
             Some("the task does not present")
         } else if task.suspended {
@@ -2326,9 +2344,8 @@ impl App {
                     })
                 );
             }
-            // Off-grid edges or a missing alpha global refuse the arrangement
-            // itself; anything else may pass with the next scene.
-            let code = if !exact_geometry || !colours_ready || self.layer_globals.alpha.is_none() {
+            // Reconsider unsupported multipliers once the scene shape changes.
+            let code = if !exact_geometry || !colours_ready || !alpha_ready {
                 wire::SCENE_UNPLACEABLE
             } else {
                 wire::SCENE_RETRY
@@ -2583,12 +2600,8 @@ impl App {
                     .get_subsurface(&surface, &root, qh, ());
                 role.set_sync();
                 let viewport = self.viewporter.get_viewport(&surface, qh, ());
-                let alpha =
-                    self.layer_globals
-                        .alpha
-                        .as_ref()
-                        .unwrap()
-                        .get_surface(&surface, qh, ());
+                let alpha = self.layer_globals.alpha.as_ref()
+                    .map(|manager| manager.get_surface(&surface, qh, ()));
                 let sync = None;
                 let timeline = self
                     .frame_timeline_manager
@@ -2661,7 +2674,9 @@ impl App {
                             let [x, y, w, h] = geometry.pixels;
                             placement.set_rectangle(x, y, w, h, width, height);
                         }
-                        v.alpha.set_multiplier(geometry.alpha);
+                        if let Some(alpha) = &v.alpha {
+                            alpha.set_multiplier(geometry.alpha);
+                        }
                         if geometry.opaque {
                             let r = Region::new(&self.compositor)?;
                             r.add(0, 0, dw, dh);
@@ -3101,6 +3116,19 @@ mod tests {
             color: 0,
             damage: None,
             keep: false,
+        }
+    }
+
+    #[test]
+    fn no_modifier_accepts_only_unit_alpha_across_the_whole_scene() {
+        let front = fixture();
+        let mut back = fixture();
+        back.opaque = false;
+        assert!(super::alpha_representable(false, [&front, &back].into_iter()));
+        for multiplier in [0, u32::MAX / 2, u32::MAX - 1] {
+            back.alpha = multiplier;
+            assert!(!super::alpha_representable(false, [&front, &back].into_iter()));
+            assert!(super::alpha_representable(true, [&front, &back].into_iter()));
         }
     }
 

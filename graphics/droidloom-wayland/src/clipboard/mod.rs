@@ -1,9 +1,10 @@
 //! Clipboard synchronization for ordinary Wayland compositors and Android.
 mod backend;
 mod wire;
-use backend::{Backend, Offer, Source};
-const BUILD_COMPATIBILITY: &str = "DROIDLOOM_CLIPBOARD_ABI=1;";
+use backend::{Backend, Offer, OfferData, Source};
+const BUILD_COMPATIBILITY: &str = "DROIDLOOM_CLIPBOARD_ABI=2;";
 use crate::App;
+use droidloom_denial_protocol::TaskObjectId;
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
@@ -22,7 +23,11 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use wayland_client::{QueueHandle, globals::GlobalList, protocol::wl_seat};
+use wayland_client::{
+    Proxy, QueueHandle,
+    globals::GlobalList,
+    protocol::{wl_data_device_manager, wl_data_offer, wl_seat},
+};
 use wire::{Blob, Clip, Description, MAX_BYTES, MAX_FILES, MAX_TEXT, Message, Received, Receiver};
 
 const MARKER: &str = "application/x-droidloom-clipboard-";
@@ -56,8 +61,45 @@ impl Mailbox {
 }
 enum Event {
     Native(u64, io::Result<Clip>),
+    Dropped(TaskObjectId, io::Result<Clip>),
     Android(u64, Received),
     Disconnected(u64),
+}
+struct DndOffer {
+    offer: wl_data_offer::WlDataOffer,
+    target: TaskObjectId,
+    android_task: Option<u64>,
+    selected: Vec<String>,
+}
+
+fn selected_mimes(mimes: &[String]) -> Vec<String> {
+    let mut selected = Vec::new();
+    if let Some(m) = [
+        TEXT,
+        "text/plain;charset=UTF-8",
+        "UTF8_STRING",
+        "text/plain",
+    ]
+    .into_iter()
+    .find(|m| mimes.iter().any(|v| v == m))
+    {
+        selected.push(m.to_string());
+    }
+    if mimes.iter().any(|m| m == "text/html") {
+        selected.push("text/html".into());
+    }
+    if mimes.iter().any(|m| m == URI) {
+        selected.push(URI.into());
+    } else if mimes.iter().any(|m| m == GNOME) {
+        selected.push(GNOME.into());
+    } else if let Some(m) = mimes
+        .iter()
+        .find(|m| m.as_str() == "image/png")
+        .or_else(|| mimes.iter().find(|m| m.starts_with("image/")))
+    {
+        selected.push(m.clone());
+    }
+    selected
 }
 #[derive(Clone)]
 struct Events {
@@ -105,6 +147,10 @@ pub(super) struct Clipboard {
     serial: Option<u32>,
     awaiting: Option<String>,
     pending_since: Option<Instant>,
+    dnd: Option<DndOffer>,
+    dnd_sequence: u64,
+    paste_after_import: Option<(String, TaskObjectId)>,
+    paste_ready: Option<TaskObjectId>,
 }
 impl Clipboard {
     #[cfg(test)]
@@ -180,6 +226,10 @@ impl Clipboard {
             serial: None,
             awaiting: None,
             pending_since: None,
+            dnd: None,
+            dnd_sequence: 0,
+            paste_after_import: None,
+            paste_ready: None,
         })
     }
     pub fn seat(&mut self, seat: &wl_seat::WlSeat, qh: &QueueHandle<App>) {
@@ -227,6 +277,114 @@ impl Clipboard {
         self.current = Some(clip.clone());
         self.outbound(Outbound::Clip(clip));
     }
+    pub fn selection_core(&mut self, offer: Option<Offer>) {
+        if self.backend.core_selection() {
+            self.selection(offer);
+        } else if let Some(offer) = offer {
+            offer.destroy();
+        }
+    }
+    pub fn dnd_enter(
+        &mut self,
+        target: Option<TaskObjectId>,
+        android_task: Option<u64>,
+        serial: u32,
+        offer: Option<wl_data_offer::WlDataOffer>,
+    ) {
+        self.dnd_leave();
+        let Some(offer) = offer else {
+            return;
+        };
+        let Some(target) = target else {
+            offer.accept(serial, None);
+            offer.destroy();
+            return;
+        };
+        let mimes = offer
+            .data::<OfferData>()
+            .map(|data| {
+                data.0
+                    .lock()
+                    .map(|mimes| mimes.clone())
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        let selected = selected_mimes(&mimes);
+        let Some(primary) = selected.first() else {
+            offer.accept(serial, None);
+            offer.destroy();
+            return;
+        };
+        offer.accept(serial, Some(primary.clone()));
+        if offer.version() >= 3 {
+            let _ = offer.set_actions(
+                wl_data_device_manager::DndAction::Copy,
+                wl_data_device_manager::DndAction::Copy,
+            );
+        }
+        self.dnd = Some(DndOffer {
+            offer,
+            target,
+            android_task,
+            selected,
+        });
+    }
+    pub fn dnd_leave(&mut self) {
+        if let Some(dnd) = self.dnd.take() {
+            dnd.offer.destroy();
+        }
+    }
+    pub fn dnd_drop(&mut self) {
+        let Some(dnd) = self.dnd.take() else {
+            return;
+        };
+        let mut pipes = Vec::new();
+        for mime in &dnd.selected {
+            match pipe() {
+                Ok((read, write)) => {
+                    let _ = dnd.offer.receive(mime.clone(), write.as_fd());
+                    pipes.push((mime.clone(), read));
+                }
+                Err(_) => {
+                    dnd.offer.destroy();
+                    return;
+                }
+            }
+        }
+        if self.workers.fetch_add(1, Ordering::AcqRel) >= 8 {
+            self.workers.fetch_sub(1, Ordering::AcqRel);
+            dnd.offer.destroy();
+            return;
+        }
+        self.dnd_sequence += 1;
+        let desc = Description {
+            id: format!("{}-dnd-{}", self.session, self.dnd_sequence),
+            base: self.revision,
+            ..Default::default()
+        };
+        let events = self.events.clone();
+        let directory = self.directory.clone();
+        let generation = self.generation.clone();
+        let workers = self.workers.clone();
+        let rev = self.revision;
+        let target = dnd.target;
+        let android_task = dnd.android_task;
+        let offer = dnd.offer;
+        spawn_background("dl-clip-drop", move || {
+            let result = read_native(desc, pipes, &directory, &generation, rev).map(|mut clip| {
+                // Only file/image drops use the native Android DragEvent path;
+                // text drops keep the clipboard + Ctrl+V path.
+                if !clip.description.blobs.is_empty() {
+                    clip.description.drag_task = android_task;
+                }
+                clip
+            });
+            let _ = offer.finish();
+            offer.destroy();
+            workers.fetch_sub(1, Ordering::AcqRel);
+            events.send(Event::Dropped(target, result));
+        });
+    }
     pub fn selection(&mut self, offer: Option<Offer>) {
         self.ready = true;
         if let Some(old) = self.offer.take() {
@@ -249,6 +407,8 @@ impl Clipboard {
         self.generation.store(self.revision, Ordering::Release);
         self.publish_pending = false;
         self.awaiting = None;
+        self.paste_after_import = None;
+        self.paste_ready = None;
         self.pending_since = Some(Instant::now());
         self.outbound(Outbound::Sync(self.revision));
         let desc = Description {
@@ -263,32 +423,7 @@ impl Clipboard {
             });
             return;
         };
-        let mut selected = Vec::new();
-        if let Some(m) = [
-            TEXT,
-            "text/plain;charset=UTF-8",
-            "UTF8_STRING",
-            "text/plain",
-        ]
-        .into_iter()
-        .find(|m| mimes.iter().any(|v| v == m))
-        {
-            selected.push(m.to_string());
-        }
-        if mimes.iter().any(|m| m == "text/html") {
-            selected.push("text/html".into());
-        }
-        if mimes.iter().any(|m| m == URI) {
-            selected.push(URI.into());
-        } else if mimes.iter().any(|m| m == GNOME) {
-            selected.push(GNOME.into());
-        } else if let Some(m) = mimes
-            .iter()
-            .find(|m| m.as_str() == "image/png")
-            .or_else(|| mimes.iter().find(|m| m.starts_with("image/")))
-        {
-            selected.push(m.clone());
-        }
+        let selected = selected_mimes(&mimes);
         if selected.is_empty() {
             self.offer = Some(offer);
             self.import(Clip {
@@ -329,6 +464,9 @@ impl Clipboard {
             workers.fetch_sub(1, Ordering::AcqRel);
             events.send(Event::Native(rev, result));
         });
+    }
+    pub fn take_paste_target(&mut self) -> Option<TaskObjectId> {
+        self.paste_ready.take()
     }
     pub fn notify_ready(&mut self, descriptors: &[libc::pollfd]) {
         let fds = self.fds();
@@ -423,6 +561,21 @@ impl Clipboard {
                     self.pending_since = None;
                     eprintln!("Droidloom clipboard: source transfer failed or exceeded limits");
                 }
+                Event::Dropped(target, Ok(clip)) => {
+                    // File/image drops carry their Android task id and are
+                    // delivered as a native DragEvent by ClipboardBridge; only
+                    // plain text drops are pasted with Ctrl+V after the ack.
+                    self.paste_after_import = if clip.description.drag_task.is_some() {
+                        None
+                    } else {
+                        Some((clip.description.id.clone(), target))
+                    };
+                    self.paste_ready = None;
+                    self.import(clip);
+                }
+                Event::Dropped(_, Err(_)) => {
+                    eprintln!("Droidloom drag-and-drop: transfer failed or exceeded limits");
+                }
                 Event::Android(connection, Received::Clip(mut clip))
                     if connection == self.connection =>
                 {
@@ -434,6 +587,8 @@ impl Clipboard {
                     self.generation.store(self.revision, Ordering::Release);
                     clip.description.base = self.revision;
                     self.awaiting = None;
+                    self.paste_after_import = None;
+                    self.paste_ready = None;
                     self.pending_since = None;
                     self.current = Some(Arc::new(clip));
                     self.publish_pending = true;
@@ -445,11 +600,18 @@ impl Clipboard {
                     if self.awaiting.as_ref() == Some(&id) {
                         self.awaiting = None;
                         self.pending_since = None;
+                        if let Some((pending, target)) = self.paste_after_import.take() {
+                            if pending == id {
+                                self.paste_ready = Some(target);
+                            }
+                        }
                     }
                 }
                 Event::Disconnected(connection) if connection == self.connection => {
                     self.peer = None;
                     self.awaiting = None;
+                    self.paste_after_import = None;
+                    self.paste_ready = None;
                     self.pending_since = None;
                     eprintln!("Droidloom clipboard: Android disconnected");
                 }
@@ -866,6 +1028,28 @@ mod tests {
             .is_err()
         );
     }
+    #[test]
+    fn drag_payloads_choose_text_file_and_image_mimes_like_clipboard() {
+        assert_eq!(
+            selected_mimes(&[
+                TEXT.into(),
+                "text/plain".into(),
+                "text/html".into(),
+                URI.into(),
+            ]),
+            vec![TEXT.to_string(), "text/html".to_string(), URI.to_string()]
+        );
+        assert_eq!(
+            selected_mimes(&[URI.into(), GNOME.into(), "image/png".into()]),
+            vec![URI.to_string()]
+        );
+        assert_eq!(
+            selected_mimes(&["image/jpeg".into(), "image/png".into()]),
+            vec!["image/png".to_string()]
+        );
+        assert!(selected_mimes(&["application/octet-stream".into()]).is_empty());
+    }
+
     #[test]
     fn replacing_queued_clipboard_work_keeps_only_latest() {
         let mailbox = Mailbox::new();

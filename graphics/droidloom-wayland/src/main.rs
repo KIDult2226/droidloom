@@ -18,6 +18,8 @@ mod gpu_layouts;
 mod imports;
 mod input;
 mod input_time;
+mod host_open;
+mod icon_png;
 mod insets;
 mod keyboard_layout;
 mod keys;
@@ -33,6 +35,7 @@ mod resize;
 mod scroll;
 mod text_input;
 mod title_bar;
+mod title_theme;
 mod titles;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -302,6 +305,8 @@ struct TaskWindow {
     applied_scale_120: u32,
     resize: resize::Pending,
     configure_serial: u32,
+    /// Latest configure serial Android acknowledged, matching `configure_serial`.
+    configure_acked: Option<u32>,
     refresh_millihz: u32,
     /// The output's turn on its panel that Denial last suggested for the
     /// window's buffers, sent with each configure as the task's hint.
@@ -456,6 +461,7 @@ struct App {
     clipboard_inputs: VecDeque<(TaskObjectId, InputEvent, u64)>,
     text_input: text_input::TextInput,
     links: links::Links,
+    host_open: host_open::HostOpen,
     /// Android's hint for each group of the host keymap, and the active group.
     keyboard_groups: Vec<keyboard_layout::Hint>,
     keyboard_group: u32,
@@ -888,6 +894,21 @@ impl App {
         })
     }
 
+    fn refresh_title_theme(&mut self) {
+        let Some(appearance) = self
+            .title_bars
+            .as_mut()
+            .and_then(title_bar::TitleBars::changed)
+        else {
+            return;
+        };
+        for task in self.tasks.values_mut() {
+            if let Some(bar) = task.title_bar.as_mut() {
+                bar.set_appearance(&appearance);
+            }
+        }
+    }
+
     /// Gives the task the density of the output it is on, when that
     /// changed: before its configure, so Android lays it out once.
     fn update_task_density(&mut self, object: TaskObjectId) -> Result<(), PresenterError> {
@@ -1297,10 +1318,10 @@ impl App {
                     decoration
                 });
                 let (title, icon) = self.titles.launcher(package);
-                title_bar = self
-                    .title_bars
-                    .as_ref()
-                    .and_then(|bars| bars.create(&window, &self.shm, &title, qh));
+                let icon_rgba = self.titles.icon_rgba(package);
+                title_bar = self.title_bars.as_ref().and_then(|bars| {
+                    bars.create(&window, &self.shm, &title, icon_rgba.as_ref(), qh)
+                });
                 window.set_title(title);
                 window.set_app_id(package.to_owned());
                 if let (Some(manager), Some(name)) = (&self.toplevel_icons, icon) {
@@ -1384,6 +1405,7 @@ impl App {
                 applied_scale_120: FRACTIONAL_SCALE_DENOMINATOR,
                 resize: resize::Pending::new(FRACTIONAL_SCALE_DENOMINATOR),
                 configure_serial: 0,
+                configure_acked: None,
                 refresh_millihz: 60_000,
                 transform: Transform::Normal,
                 entered_outputs: Vec::new(),
@@ -1525,6 +1547,7 @@ impl App {
             task.applied_opaque = None;
             task.buffer_size = (buffer_width, buffer_height);
             task.configure_serial = serial;
+            task.configure_acked = None;
             task.refresh_millihz = refresh;
             if let Some(viewport) = task.viewport.as_ref() {
                 let destination_width = i32::try_from(width)
@@ -2178,6 +2201,9 @@ impl App {
         self.retire_contacts(Some(object));
         self.task_work.remove(object);
         self.activation.remove(object);
+        if self.text_input.entered == Some(object) {
+            self.text_input.entered = None;
+        }
         if let Some(mut task) = self.tasks.remove(&object) {
             // The app may live on without a window; its floor goes with it.
             if task.timeline.cpu_floor != 0 {
@@ -2220,6 +2246,7 @@ impl App {
         if self.focused == Some(object) {
             self.focused = None;
         }
+        self.update_text_input();
         if self.endpoint.is_some() {
             if let Err(error) = self.update_output_refreshes() {
                 self.fail(&error);
@@ -2231,6 +2258,9 @@ impl App {
         self.abort_timeline_work(object, frame_timeline::Terminal::Configure)?;
         self.retire_contacts(Some(object));
         self.activation.remove(object);
+        if self.text_input.entered == Some(object) {
+            self.text_input.entered = None;
+        }
         let task = self
             .tasks
             .get_mut(&object)
@@ -2284,6 +2314,7 @@ impl App {
         if self.focused == Some(object) {
             self.focused = None;
         }
+        self.update_text_input();
         eprintln!(
             "Droidloom destroyed terminal Android xdg_toplevel object={}",
             object.0
@@ -2449,9 +2480,15 @@ impl App {
                 self.publish_display_power()?;
             }
             EndpointAction::TimelinesBound { .. }
-            | EndpointAction::ConfigureAcknowledged { .. }
             | EndpointAction::SupersededPresentDiscarded { .. }
             | EndpointAction::Pong { .. } => {}
+            EndpointAction::ConfigureAcknowledged { object, serial } => {
+                if let Some(task) = self.tasks.get_mut(&object)
+                    && task.configure_serial == serial
+                {
+                    task.configure_acked = Some(serial);
+                }
+            }
             EndpointAction::SetFrameRate { object, millihz } => {
                 if let Some(task) = self.tasks.get_mut(&object) {
                     if task.frame_rate != millihz {
@@ -2737,6 +2774,43 @@ impl App {
         }
     }
 
+    /// Paste the clipboard into the task that accepted a host drag-and-drop.
+    fn paste_after_drop(&mut self, object: TaskObjectId) -> Result<(), PresenterError> {
+        if !self.tasks.contains_key(&object) {
+            return Ok(());
+        }
+        if self.focused != Some(object) {
+            self.set_focus(Some(object))?;
+        }
+        let base = monotonic_timestamp_nanos()?;
+        const KEY_LEFTCTRL: u32 = 29;
+        const KEY_V: u32 = 47;
+        for (index, (action, keycode)) in [
+            (KeyAction::Down, KEY_LEFTCTRL),
+            (KeyAction::Down, KEY_V),
+            (KeyAction::Up, KEY_V),
+            (KeyAction::Up, KEY_LEFTCTRL),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let timestamp = base + index as u64 * 1_000_000;
+            let sent = self.send_input(
+                object,
+                InputEvent::Key {
+                    action,
+                    keycode,
+                    repeat: 0,
+                },
+                timestamp,
+            )?;
+            if !sent {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Send one event stamped with its hardware time on the shared monotonic clock.
     fn send_input(
         &mut self,
@@ -2866,6 +2940,62 @@ impl App {
             .filter(|task| !task.closing && task.window.is_some())
             .and_then(|task| task.android_task);
         self.text_input.update(task);
+        self.sync_text_input_geometry();
+    }
+
+    /// Cursor geometry is trusted only for the active editor's task when that
+    /// task's entered and focused surfaces agree, Android acknowledged the
+    /// current configure, and its buffer pixels plus scale match the mapped
+    /// surface content area. A compositor/CSD title bar is separate from the
+    /// Android content surface, so it contributes no offset here.
+    fn geometry_target(&self) -> Option<text_input::GeometryTarget> {
+        let object = self.focused?;
+        if self.text_input.entered != Some(object) {
+            return None;
+        }
+        let task = self.tasks.get(&object)?;
+        if task.closing
+            || task.unmap_requested
+            || task.suspended
+            || !task.accepts_present()
+            || task.resize.has_pending()
+        {
+            return None;
+        }
+        let android_task = task.android_task.filter(|task| *task != 0)?;
+        let (session, task_id, show_request) = self.text_input.enabled_identity()?;
+        if task_id != android_task {
+            return None;
+        }
+        if task.configure_serial == 0 || task.configure_acked != Some(task.configure_serial) {
+            return None;
+        }
+        let (logical_width, logical_height) = task.logical_size?;
+        let (buffer_width, buffer_height) = task.buffer_size;
+        if logical_width == 0
+            || logical_height == 0
+            || buffer_width == 0
+            || buffer_height == 0
+            || scale_dimension(logical_width, task.applied_scale_120).ok()? != buffer_width
+            || scale_dimension(logical_height, task.applied_scale_120).ok()? != buffer_height
+        {
+            return None;
+        }
+        Some(text_input::GeometryTarget {
+            session,
+            task: task_id,
+            show_request,
+            logical: (logical_width, logical_height),
+            buffer: (buffer_width, buffer_height),
+            scale_120: task.applied_scale_120,
+            transform: task.transform as u8,
+            configure_serial: task.configure_serial,
+        })
+    }
+
+    fn sync_text_input_geometry(&mut self) {
+        let target = self.geometry_target();
+        self.text_input.sync_geometry(target);
     }
 
     fn pump_text_input(&mut self) {
@@ -4407,6 +4537,7 @@ fn run() -> Result<(), PresenterError> {
             globals.bind(&qh, 1..=2, ()).ok(),
         )?,
         links: links::Links::start(socket_path.with_file_name("links.sock"))?,
+        host_open: host_open::HostOpen::start()?,
         keyboard_groups: Vec::new(),
         keyboard_group: 0,
         registry_state: RegistryState::new(&globals),
@@ -4498,6 +4629,11 @@ fn run_presenter_loop(
         app.drain_layers(&qh, &mut layer_tasks)?;
         app.pump_text_input();
         app.clipboard.pump(&qh);
+        if let Some(object) = app.clipboard.take_paste_target() {
+            if let Err(error) = app.paste_after_drop(object) {
+                eprintln!("Droidloom drag-and-drop paste: {error}");
+            }
+        }
         if !app.clipboard.blocked() {
             while let Some((object, input, timestamp)) = app.clipboard_inputs.pop_front() {
                 if app.tasks.contains_key(&object) {
@@ -4611,6 +4747,19 @@ fn poll_sources(
         events: libc::POLLIN,
         revents: 0,
     });
+    descriptors.push(libc::pollfd {
+        fd: app.host_open.fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    let title_theme = app.title_bars.as_ref().and_then(title_bar::TitleBars::fd);
+    if let Some(fd) = title_theme {
+        descriptors.push(libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+    }
     if let Some((fd, events)) = app.direct_input.fd() {
         descriptors.push(libc::pollfd {
             fd,
@@ -4711,6 +4860,13 @@ fn poll_sources(
     {
         app.controllers.readable();
     }
+    if title_theme.is_some_and(|fd| {
+        descriptors
+            .iter()
+            .any(|event| event.fd == fd && event.revents & libc::POLLIN != 0)
+    }) {
+        app.refresh_title_theme();
+    }
     let links = app.links.fd();
     if descriptors
         .iter()
@@ -4718,6 +4874,14 @@ fn poll_sources(
         && let Some(link) = app.links.next()
     {
         app.activation.open_link(&event_queue.handle(), link);
+    }
+    let host_open = app.host_open.fd();
+    if descriptors
+        .iter()
+        .any(|event| event.fd == host_open && event.revents & libc::POLLIN != 0)
+        && let Some(request) = app.host_open.next()
+    {
+        app.activation.open_file(&event_queue.handle(), request);
     }
     app.direct_input.notify_ready(descriptors);
     if app

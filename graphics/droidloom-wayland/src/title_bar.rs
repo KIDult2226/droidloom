@@ -5,6 +5,7 @@
 //! compositor draws.
 
 use std::num::NonZeroU32;
+use std::os::fd::RawFd;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,6 +15,7 @@ use sctk_adwaita::{AdwaitaFrame, FrameConfig};
 use smithay_client_toolkit::compositor::CompositorState;
 use smithay_client_toolkit::reexports::csd_frame::{
     CursorIcon, DecorationsFrame, FrameAction, FrameClick, ResizeEdge, WindowManagerCapabilities,
+    WindowState,
 };
 use smithay_client_toolkit::seat::pointer::{
     BTN_LEFT, BTN_RIGHT, PointerData, PointerEvent, PointerEventKind, ThemeSpec, ThemedPointer,
@@ -30,6 +32,7 @@ use wayland_client::protocol::{wl_pointer, wl_seat, wl_shm, wl_subsurface, wl_su
 use wayland_client::{Connection, Proxy, QueueHandle};
 use wayland_protocols::xdg::shell::client::xdg_toplevel;
 
+use crate::title_theme::{self, BackColors, ButtonColors, TitleAppearance};
 use crate::App;
 
 /// glibc 2.43 gave `acosf` a new version, and a program linked to it starts on
@@ -46,16 +49,118 @@ use smithay_client_toolkit::shm::slot::Buffer as SlotBuffer;
 /// Android lays a hardware keyboard out from evdev codes, so this route carries
 /// evdev: KEY_BACK is 158. (4 is KEY_3 and would type a digit.)
 const KEY_BACK: u32 = 158;
-/// The button's size in logical pixels, both as a surface and as a hit box.
-pub(super) const BACK_SIZE: f64 = 32.0;
+/// Preferred width of the back button's touch target, in logical pixels. The
+/// full title-bar height (35 logical pixels) gives it a 60x35 target starting
+/// at the window's left and top edges. Its chevron and press centre is x=30,
+/// outside niri's top-left corner-grip hit area (`x[0,25) y[0,25)`) so a
+/// horizontal swipe from the centre cancels the button instead of resizing.
+pub(super) const BACK_WIDTH: u32 = 60;
+/// A narrow window may share the bar with its right-side buttons; shrink the
+/// target down to this, then hide it rather than overlap them, the drag area,
+/// or pull the centred button back inside niri's x[0,25) grip. At 54 the
+/// centre is x=27, two logical pixels outside the grip hit rectangle, and a
+/// 24px button circle stays clear of the visible x[5,15) y[5,15) grip.
+pub(super) const BACK_MIN_WIDTH: u32 = 54;
 /// How far a press may drift outside the box before it is a drag, not a tap.
 pub(super) const SLOP: f64 = 4.0;
 
-/// Where the button is placed, in the *content* surface's coordinates: the
-/// frame draws the title bar above the content, at a negative y.
-pub(super) fn back_origin(location: (i32, i32)) -> (i32, i32) {
-    let (x, y) = location;
-    (x + 32, y + 2) // Clear the compositor's 30px touch-resize corner.
+/// Matching the right-side sctk-adwaita buttons (24 logical px diameter): the
+/// back button draws the same circular chip so all window controls share one
+/// visual weight.
+const BUTTON_RADIUS: f64 = 12.0;
+/// Chevron geometry, centred in the chip; 1.5 logical px stroke matches the
+/// right-side icons instead of the old oversized chevron.
+const CHEVRON_HALF_WIDTH: f64 = 2.6;
+const CHEVRON_ARM: f64 = 4.6;
+const CHEVRON_STROKE_HALF: f64 = 0.75;
+
+/// How sctk-adwaita lays out the window's right-side buttons in logical pixels.
+const RIGHT_BUTTON_SIZE: u32 = 24;
+const RIGHT_BUTTON_MARGIN: u32 = 5;
+const RIGHT_BUTTON_SPACING: u32 = 13;
+/// Gap kept between the back target and the right-side buttons (still drag area).
+const BACK_GAP: u32 = 6;
+/// Left margin for the app icon/title when the back button is hidden.
+const TITLE_SIDE_MARGIN: f32 = 10.0;
+/// Gap between the back button hit box and the app icon/title.
+const TITLE_BACK_GAP: f32 = 4.0;
+
+/// The back button's logical box, relative to the decorated window's top-left
+/// corner. The window itself is placed on the content surface at `location`,
+/// which is where the title bar starts (a negative y above the content).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BackRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl BackRect {
+    /// The box's top-left on the content/parent surface.
+    pub(super) fn position(&self, window_location: (i32, i32)) -> (i32, i32) {
+        (window_location.0 + self.x, window_location.1 + self.y)
+    }
+}
+
+/// The chevron and balanced press/slide-off origin inside the box: the exact
+/// geometric centre, so the left and right slide-off distances are equal.
+pub(super) fn chevron_center(width: f64, height: f64) -> (f64, f64) {
+    (width / 2.0, height / 2.0)
+}
+
+/// How many buttons sctk-adwaita draws on the right: close always, maximize
+/// and minimize only when the compositor's window-manager capabilities allow.
+pub(super) fn right_button_count(capabilities: Option<WindowManagerCapabilities>) -> u32 {
+    let capabilities = capabilities.unwrap_or_else(WindowManagerCapabilities::all);
+    1 + u32::from(capabilities.contains(WindowManagerCapabilities::MAXIMIZE))
+        + u32::from(capabilities.contains(WindowManagerCapabilities::MINIMIZE))
+}
+
+/// The title bar's right-side button cluster width measured leftwards from
+/// the window's right edge: margin + buttons + spacing between them.
+pub(super) fn right_buttons_span(buttons: u32) -> u32 {
+    if buttons == 0 {
+        return 0;
+    }
+    RIGHT_BUTTON_MARGIN
+        + RIGHT_BUTTON_SIZE
+        + (buttons - 1) * (RIGHT_BUTTON_SIZE + RIGHT_BUTTON_SPACING)
+}
+
+/// Where the back button fits on a window: flush with the left and top edges,
+/// preferred 60x35 logical, shrunk to leave the right-side buttons and a drag
+/// gap untouched, or `None` when a centred target clearing niri's corner grip
+/// cannot fit.
+pub(super) fn back_rect(
+    window_width: u32,
+    title_height: u32,
+    right_buttons: u32,
+) -> Option<BackRect> {
+    if window_width == 0 || title_height == 0 {
+        return None;
+    }
+    let available = if right_buttons == 0 {
+        window_width
+    } else {
+        window_width
+            .saturating_sub(right_buttons_span(right_buttons))
+            .saturating_sub(BACK_GAP)
+    };
+    let width = BACK_WIDTH.min(available);
+    (width >= BACK_MIN_WIDTH).then_some(BackRect {
+        x: 0,
+        y: 0,
+        width,
+        height: title_height,
+    })
+}
+
+/// Integer buffer scale matching sctk-adwaita's `ceil(scale_factor)`: a
+/// fractional output scale still renders the title bar and this surface at
+/// the same pixel density, while logical geometry stays scale-independent.
+pub(super) fn buffer_scale(scale_120: u32) -> u32 {
+    scale_120.div_ceil(120).clamp(1, 8)
 }
 
 /// Who owns the current press. One owner at a time: a second finger or the
@@ -103,33 +208,34 @@ pub(super) enum ButtonEvent {
 
 /// The press state machine plus its event dispatch, in the button surface's own
 /// coordinates. Pointer and touch positions for this subsurface arrive local to
-/// it (`0..BACK_SIZE`), never in parent coordinates.
+/// it (`0..width` by `0..height`), never in parent coordinates.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct PressState {
     visible: bool,
+    width: f64,
+    height: f64,
     armed: bool,
     owner: Option<Owner>,
     last: (f64, f64),
 }
 
-fn inside_local((x, y): (f64, f64)) -> bool {
-    x >= 0.0 && y >= 0.0 && x < BACK_SIZE && y < BACK_SIZE
-}
-
-fn within_slop(at: (f64, f64)) -> bool {
-    let (x, y) = at;
-    x >= -SLOP && y >= -SLOP && x < BACK_SIZE + SLOP && y < BACK_SIZE + SLOP
-}
-
 impl PressState {
-    /// A hidden button (fullscreen, no title bar) cannot arm, and hiding drops
-    /// the press: nothing left to release and nothing to re-show.
-    pub(super) fn set_visible(&mut self, visible: bool) {
-        self.visible = visible;
-        if !visible {
+    /// Place the hit box in logical units local to the button's surface. A
+    /// hidden box, or a resize that changes its bounds, drops any press so a
+    /// stale finger or pointer cannot release (or arm) the new box.
+    pub(super) fn set_bounds(&mut self, width: f64, height: f64) {
+        let visible = width > 0.0 && height > 0.0;
+        if !visible || self.width != width || self.height != height {
             self.armed = false;
             self.owner = None;
         }
+        self.visible = visible;
+        self.width = width;
+        self.height = height;
+    }
+
+    pub(super) fn hide(&mut self) {
+        self.set_bounds(0.0, 0.0);
     }
 
     pub(super) fn visible(&self) -> bool {
@@ -144,10 +250,18 @@ impl PressState {
         self.owner == Some(owner)
     }
 
+    fn inside(&self, (x, y): (f64, f64)) -> bool {
+        x >= 0.0 && y >= 0.0 && x < self.width && y < self.height
+    }
+
+    fn within_slop(&self, (x, y): (f64, f64)) -> bool {
+        x >= -SLOP && y >= -SLOP && x < self.width + SLOP && y < self.height + SLOP
+    }
+
     /// Start a press, unless one is already owned: a second finger or the
     /// pointer must never replace it.
     fn press(&mut self, at: (f64, f64), owner: Owner) -> bool {
-        if !self.visible || self.owner.is_some() || !inside_local(at) {
+        if !self.visible || self.owner.is_some() || !self.inside(at) {
             return false;
         }
         self.armed = true;
@@ -158,7 +272,7 @@ impl PressState {
 
     fn moved(&mut self, at: (f64, f64)) {
         self.last = at;
-        if self.armed && !within_slop(at) {
+        if self.armed && !self.within_slop(at) {
             self.armed = false;
         }
     }
@@ -171,7 +285,7 @@ impl PressState {
         if let Some(at) = at {
             self.last = at;
         }
-        let send = self.armed && inside_local(self.last);
+        let send = self.armed && self.inside(self.last);
         self.armed = false;
         self.owner = None;
         send
@@ -316,13 +430,29 @@ impl ContactGate {
     }
 }
 
-/// One window's back button: a shm subsurface over the title bar's left edge.
+/// One window's back button: a shm subsurface hugging the title bar's top-left
+/// corner. Its buffer and hit box only cover that corner; everything else on
+/// the title bar stays with sctk-adwaita (drag and the right-side buttons).
+struct BackFaces {
+    active_idle: SlotBuffer,
+    active_hover: SlotBuffer,
+    active_pressed: SlotBuffer,
+    inactive_idle: SlotBuffer,
+    inactive_hover: SlotBuffer,
+}
+
 pub(super) struct BackButton {
     surface: wl_surface::WlSurface,
     /// Kept alive: dropping it would destroy the button's surface.
     _subsurface: wl_subsurface::WlSubsurface,
     pool: SlotPool,
-    faces: Option<(SlotBuffer, SlotBuffer)>,
+    faces: Option<BackFaces>,
+    faces_palette: Option<BackColors>,
+    palette: BackColors,
+    active: bool,
+    hovered: bool,
+    width: u32,
+    height: u32,
     scale: u32,
     shown: bool,
     state: PressState,
@@ -334,9 +464,9 @@ impl BackButton {
         shm: &Shm,
         qh: &QueueHandle<App>,
         subcompositor: &SubcompositorState,
+        palette: BackColors,
     ) -> Option<Self> {
-        let side = BACK_SIZE as usize * 4;
-        let pool = SlotPool::new(side * side * 4 * 2, shm).ok()?;
+        let pool = SlotPool::new(5, shm).ok()?;
         let parent = window.wl_surface().clone();
         let (subsurface, surface) = subcompositor.create_subsurface(parent, qh);
         subsurface.set_desync();
@@ -345,73 +475,143 @@ impl BackButton {
             _subsurface: subsurface,
             pool,
             faces: None,
+            faces_palette: None,
+            palette,
+            active: false,
+            hovered: false,
+            width: 0,
+            height: 0,
             scale: 0,
             shown: false,
             state: PressState::default(),
         })
     }
 
-    /// Follow the frame: position from the frame's location (parent space),
-    /// visibility from the title bar's height.
-    pub(super) fn place(&mut self, location: (i32, i32), title_height: u32, scale: u32) {
-        let (x, y) = back_origin(location);
-        self._subsurface.set_position(x, y);
-        self.state.set_visible(title_height > 0);
-        self.ensure(scale);
-        self.refresh();
+    /// Follow the matugen palette; `place` rebuilds the faces and repaints.
+    pub(super) fn set_palette(&mut self, palette: BackColors) {
+        self.palette = palette;
     }
 
-    fn ensure(&mut self, scale: u32) {
-        let scale = scale.clamp(1, 4);
-        if self.faces.is_some() && self.scale == scale {
-            return;
+    /// Dim the chip with the window's focus state like the right-side buttons.
+    pub(super) fn set_active(&mut self, active: bool) {
+        if self.active != active {
+            self.active = active;
+            self.refresh();
         }
-        let side = BACK_SIZE as i32 * scale as i32;
-        let stride = side * 4;
-        let Ok((normal, canvas)) =
-            self.pool.create_buffer(side, side, stride, wl_shm::Format::Argb8888)
-        else {
+    }
+
+    /// Follow the frame: place the top-left corner at the decorated window's
+    /// top-left (`window_location`, parent space), keep the hit box in the
+    /// logical rect sctk-adwaita left free, and hide when there is no room.
+    pub(super) fn place(
+        &mut self,
+        window_location: (i32, i32),
+        rect: Option<BackRect>,
+        scale: u32,
+    ) {
+        let Some(rect) = rect else {
+            self.state.hide();
+            self.refresh();
             return;
         };
-        paint(canvas, side as usize, stride as usize, false);
-        let Ok((pressed, canvas)) =
-            self.pool.create_buffer(side, side, stride, wl_shm::Format::Argb8888)
-        else {
-            return;
-        };
-        paint(canvas, side as usize, stride as usize, true);
-        self.surface.set_buffer_scale(scale as i32);
-        let old = self.faces.replace((normal, pressed));
-        self.scale = scale;
-        self.shown = false;
+        let (x, y) = rect.position(window_location);
+        self._subsurface.set_position(x, y);
+        self.state
+            .set_bounds(f64::from(rect.width), f64::from(rect.height));
+        let old = self.ensure(rect.width, rect.height, scale);
         self.refresh();
         drop(old);
     }
 
-    /// Draw what the state says: nothing while hidden, the pressed face while
-    /// armed, the idle face otherwise.
+    /// Rebuild the two faces for this logical size and integer scale. Unchanged
+    /// boxes keep their faces and press state.
+    fn ensure(
+        &mut self,
+        width: u32,
+        height: u32,
+        scale: u32,
+    ) -> Option<BackFaces> {
+        let scale = scale.clamp(1, 8);
+        if self.faces.is_some()
+            && self.width == width
+            && self.height == height
+            && self.scale == scale
+            && self.faces_palette == Some(self.palette)
+        {
+            return None;
+        }
+        let Some(faces) = make_faces(&mut self.pool, width, height, scale, self.palette) else {
+            // Without faces, never keep the last buffer covering the corner.
+            let old = self.faces.take();
+            self.faces_palette = None;
+            self.width = 0;
+            self.height = 0;
+            self.scale = 0;
+            self.surface.attach(None, 0, 0);
+            self.surface.commit();
+            self.shown = false;
+            drop(old);
+            return None;
+        };
+        let old = self.faces.replace(faces);
+        self.faces_palette = Some(self.palette);
+        self.width = width;
+        self.height = height;
+        self.scale = scale;
+        self.surface.set_buffer_scale(scale as i32);
+        old
+    }
+
+    /// Draw what the state says: the circular chip matches the right-side
+    /// buttons, with hover and pressed variants plus an inactive dimming.
     fn refresh(&mut self) {
-        if !self.state.visible() {
+        let face = if self.state.visible() {
+            self.faces.as_ref().map(|faces| {
+                if self.active {
+                    if self.state.armed() {
+                        &faces.active_pressed
+                    } else if self.hovered {
+                        &faces.active_hover
+                    } else {
+                        &faces.active_idle
+                    }
+                } else if self.hovered {
+                    &faces.inactive_hover
+                } else {
+                    &faces.inactive_idle
+                }
+            })
+        } else {
+            None
+        };
+        let Some(buffer) = face else {
             if self.shown {
                 self.surface.attach(None, 0, 0);
                 self.surface.commit();
                 self.shown = false;
             }
             return;
-        }
-        let Some((normal, pressed)) = self.faces.as_ref() else {
-            return;
         };
-        let buffer = if self.state.armed() { pressed } else { normal };
-        let side = BACK_SIZE as i32 * self.scale as i32;
+        let width = self.width as i32 * self.scale as i32;
+        let height = self.height as i32 * self.scale as i32;
         self.surface.attach(Some(buffer.wl_buffer()), 0, 0);
-        self.surface.damage_buffer(0, 0, side, side);
+        self.surface.damage_buffer(0, 0, width, height);
         self.surface.commit();
         self.shown = true;
     }
 
     /// The one entry point for events routed here; also repaints.
     pub(super) fn dispatch(&mut self, event: ButtonEvent) -> ButtonAction {
+        if let ButtonEvent::Pointer { kind, on_button, .. } = event {
+            self.hovered = match kind {
+                PointerKind::Enter
+                | PointerKind::Motion
+                | PointerKind::Press
+                | PointerKind::Release => on_button,
+                PointerKind::Leave => false,
+                PointerKind::Other => self.hovered,
+            };
+        }
         let action = self.state.dispatch(event);
         self.refresh();
         action
@@ -428,46 +628,139 @@ impl BackButton {
     }
 }
 
-/// A left-pointing chevron on a transparent face; the pressed face is filled.
-fn paint(canvas: &mut [u8], side: usize, stride: usize, pressed: bool) {
-    for y in 0..side {
-        for x in 0..side {
+fn make_faces(
+    pool: &mut SlotPool,
+    width: u32,
+    height: u32,
+    scale: u32,
+    palette: BackColors,
+) -> Option<BackFaces> {
+    let pixel_width = i32::try_from(width.checked_mul(scale)?).ok()?;
+    let pixel_height = i32::try_from(height.checked_mul(scale)?).ok()?;
+    let stride = pixel_width.checked_mul(4)?;
+    let mut make = |colors: ButtonColors| -> Option<SlotBuffer> {
+        let (buffer, canvas) =
+            pool.create_buffer(pixel_width, pixel_height, stride, wl_shm::Format::Argb8888)
+                .ok()?;
+        paint(
+            canvas,
+            pixel_width as usize,
+            pixel_height as usize,
+            stride as usize,
+            width as f64,
+            height as f64,
+            scale,
+            colors,
+        );
+        Some(buffer)
+    };
+    Some(BackFaces {
+        active_idle: make(palette.idle)?,
+        active_hover: make(palette.hover)?,
+        active_pressed: make(palette.pressed)?,
+        inactive_idle: make(palette.inactive_idle)?,
+        inactive_hover: make(palette.inactive_hover)?,
+    })
+}
+
+fn distance_to_segment(
+    px: f64,
+    py: f64,
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+) -> f64 {
+    let dx = bx - ax;
+    let dy = by - ay;
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 > 0.0 {
+        (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let qx = ax + t * dx;
+    let qy = ay + t * dy;
+    ((px - qx).powi(2) + (py - qy).powi(2)).sqrt()
+}
+
+/// A circular chip with a left-pointing chevron, matching the right-side
+/// sctk-adwaita buttons. The buffer is wl_shm ARGB8888 (little-endian B,G,R,A)
+/// with premultiplied alpha, so colours are written in that order.
+fn paint(
+    canvas: &mut [u8],
+    pixel_width: usize,
+    pixel_height: usize,
+    stride: usize,
+    width: f64,
+    height: f64,
+    scale: u32,
+    colors: ButtonColors,
+) {
+    let scale_f = f64::from(scale);
+    let (center_x, center_y) = chevron_center(width, height);
+    let left = (center_x - CHEVRON_HALF_WIDTH, center_y);
+    let top_right = (center_x + CHEVRON_HALF_WIDTH, center_y - CHEVRON_ARM);
+    let bottom_right = (center_x + CHEVRON_HALF_WIDTH, center_y + CHEVRON_ARM);
+    let background = colors.background;
+    let icon = colors.icon;
+    for y in 0..pixel_height {
+        for x in 0..pixel_width {
             let offset = y * stride + x * 4;
             if offset + 3 >= canvas.len() {
                 continue;
             }
-            let fill = if pressed { [0x40, 0x40, 0x40, 0x66] } else { [0, 0, 0, 0] };
-            canvas[offset..offset + 4].copy_from_slice(&fill);
-        }
-    }
-    let unit = side as f64 / BACK_SIZE as f64;
-    let cx = side as f64 / 2.0 - 3.0 * unit;
-    let cy = side as f64 / 2.0;
-    let arm = 6.0 * unit;
-    let thickness = (2.2 * unit).max(1.6);
-    for step in 0..=48 {
-        let t = step as f64 / 48.0;
-        splat(canvas, side, stride, cx + t * arm, cy - t * arm, thickness);
-        splat(canvas, side, stride, cx + t * arm, cy + t * arm, thickness);
-    }
-}
-
-fn splat(canvas: &mut [u8], side: usize, stride: usize, x: f64, y: f64, radius: f64) {
-    let r = radius.ceil() as i32;
-    for dy in -r..=r {
-        for dx in -r..=r {
-            if (dx * dx + dy * dy) as f64 > radius * radius {
+            let pixel_x = x as f64 + 0.5;
+            let pixel_y = y as f64 + 0.5;
+            let dx = pixel_x - center_x * scale_f;
+            let dy = pixel_y - center_y * scale_f;
+            let circle = (BUTTON_RADIUS * scale_f + 0.5 - (dx * dx + dy * dy).sqrt())
+                .clamp(0.0, 1.0) as f32;
+            if circle <= 0.0 {
+                canvas[offset..offset + 4].copy_from_slice(&[0, 0, 0, 0]);
                 continue;
             }
-            let px = x.round() as i32 + dx;
-            let py = y.round() as i32 + dy;
-            if px < 0 || py < 0 || px as usize >= side || py as usize >= side {
+            let logical_x = pixel_x / scale_f;
+            let logical_y = pixel_y / scale_f;
+            let chevron_distance = distance_to_segment(
+                logical_x,
+                logical_y,
+                left.0,
+                left.1,
+                top_right.0,
+                top_right.1,
+            )
+            .min(distance_to_segment(
+                logical_x,
+                logical_y,
+                left.0,
+                left.1,
+                bottom_right.0,
+                bottom_right.1,
+            ));
+            let chevron = (CHEVRON_STROKE_HALF * scale_f + 0.5
+                - chevron_distance * scale_f)
+                .clamp(0.0, 1.0) as f32;
+            let circle_alpha = circle * background.alpha();
+            let icon_alpha = chevron * icon.alpha();
+            let out_alpha = icon_alpha + circle_alpha * (1.0 - icon_alpha);
+            if out_alpha <= 0.0 {
+                canvas[offset..offset + 4].copy_from_slice(&[0, 0, 0, 0]);
                 continue;
             }
-            let offset = py as usize * stride + px as usize * 4;
-            if offset + 3 < canvas.len() {
-                canvas[offset..offset + 4].copy_from_slice(&[0xff, 0xff, 0xff, 0xff]);
-            }
+            let red = icon.red() * icon_alpha
+                + background.red() * circle_alpha * (1.0 - icon_alpha);
+            let green = icon.green() * icon_alpha
+                + background.green() * circle_alpha * (1.0 - icon_alpha);
+            let blue = icon.blue() * icon_alpha
+                + background.blue() * circle_alpha * (1.0 - icon_alpha);
+            let byte = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+            canvas[offset..offset + 4].copy_from_slice(&[
+                byte(blue),
+                byte(green),
+                byte(red),
+                byte(out_alpha),
+            ]);
         }
     }
 }
@@ -475,6 +768,7 @@ fn splat(canvas: &mut [u8], side: usize, stride: usize, x: f64, y: f64, radius: 
 pub struct TitleBars {
     compositor: Arc<CompositorState>,
     subcompositor: Arc<SubcompositorState>,
+    theme: title_theme::TitleTheme,
     pointer: Option<ThemedPointer>,
     /// The window whose title bar or border the pointer is on.
     hovered: Option<TaskObjectId>,
@@ -494,6 +788,7 @@ impl TitleBars {
         Some(Self {
             compositor: Arc::new(compositor),
             subcompositor: Arc::new(subcompositor),
+            theme: title_theme::TitleTheme::load(),
             pointer: None,
             hovered: None,
             back_pressed: None,
@@ -502,26 +797,50 @@ impl TitleBars {
         })
     }
 
+    /// Poll descriptor for Dux's `dms-colors.json`.
+    pub fn fd(&self) -> Option<RawFd> {
+        self.theme.fd()
+    }
+
+    /// Reload the palette if DMS changed; returns the new appearance.
+    pub fn changed(&mut self) -> Option<TitleAppearance> {
+        self.theme
+            .changed()
+            .then(|| self.theme.appearance().clone())
+    }
+
     pub fn create(
         &self,
         window: &Window,
         shm: &Shm,
         title: &str,
+        icon: Option<&(u32, u32, Vec<u8>)>,
         qh: &QueueHandle<App>,
     ) -> Option<TitleBar> {
+        let appearance = self.theme.appearance();
         let mut frame = AdwaitaFrame::new(
             window,
             shm,
             self.compositor.clone(),
             self.subcompositor.clone(),
             qh.clone(),
-            FrameConfig::auto(),
+            FrameConfig::new(appearance.theme.clone()),
         )
         .inspect_err(|error| eprintln!("Droidloom: no title bar: {error}"))
         .ok()?;
         frame.set_title(title);
-        let back = BackButton::create(window, shm, qh, &self.subcompositor);
-        Some(TitleBar { frame, capabilities: None, shown: None, back })
+        if let Some((width, height, rgba)) = icon {
+            frame.set_title_icon_rgba(*width, *height, rgba);
+        }
+        let back =
+            BackButton::create(window, shm, qh, &self.subcompositor, appearance.back);
+        Some(TitleBar {
+            frame,
+            capabilities: None,
+            shown: None,
+            back,
+            active: false,
+        })
     }
 }
 
@@ -532,6 +851,8 @@ pub struct TitleBar {
     shown: Option<(LogicalSize, u32)>,
     /// The back button at the title bar's left, when one could be made.
     back: Option<BackButton>,
+    /// Whether the toplevel is activated; the back button dims with the frame.
+    active: bool,
 }
 
 impl TitleBar {
@@ -546,6 +867,13 @@ impl TitleBar {
             self.shown = None;
         }
         self.frame.update_state(configure.state);
+        let active = configure.state.contains(WindowState::ACTIVATED);
+        if self.active != active {
+            self.active = active;
+            if let Some(back) = &mut self.back {
+                back.set_active(active);
+            }
+        }
         let (width, height) = configure.new_size;
         let height = height.map(|height| self.frame.subtract_borders(NonZeroU32::MIN, height).1);
         (
@@ -557,6 +885,17 @@ impl TitleBar {
     pub fn bounds(&self, (width, height): (u32, u32)) -> (u32, u32) {
         let (_, title) = self.frame.add_borders(0, 0);
         (width, height.saturating_sub(title).max(1))
+    }
+
+    /// Apply a new matugen palette without recreating the window or frame.
+    pub fn set_appearance(&mut self, appearance: &TitleAppearance) {
+        self.frame
+            .set_config(FrameConfig::new(appearance.theme.clone()));
+        if let Some(back) = &mut self.back {
+            back.set_palette(appearance.back);
+        }
+        self.place_back();
+        self.redraw();
     }
 
     /// Fit the content. The window's next frame applies it.
@@ -587,15 +926,29 @@ impl TitleBar {
     }
 
     /// Keep the button on the title bar: its origin is the frame's (a negative y
-    /// above the content), and a zero title height means it must not show.
+    /// above the content), flush left and top; a zero title height or a narrow
+    /// window with no room before the right-side buttons hides it.
     fn place_back(&mut self) {
-        let location = self.frame.location();
+        let window_location = self.frame.location();
         let (_, title) = self.frame.add_borders(0, 0);
-        let scale = self.shown.map_or(1, |(_, scale_120)| {
-            (scale_120 as f64 / 120.0).round().max(1.0) as u32
+        let rect = self.shown.and_then(|(size, _)| {
+            back_rect(
+                size.width,
+                title,
+                right_button_count(self.capabilities),
+            )
         });
+        // Keep the app icon/title after the back button's hit box, or at the
+        // normal side margin when a narrow window hides the back button.
+        let title_left = rect
+            .map(|back| back.width as f32 + TITLE_BACK_GAP)
+            .unwrap_or(TITLE_SIDE_MARGIN);
+        self.frame.set_title_left(Some(title_left));
+        let scale = self
+            .shown
+            .map_or(1, |(_, scale_120)| buffer_scale(scale_120));
         if let Some(back) = &mut self.back {
-            back.place(location, title, scale);
+            back.place(window_location, rect, scale);
         }
     }
 }
@@ -1000,10 +1353,14 @@ smithay_client_toolkit::delegate_subcompositor!(App);
 #[cfg(test)]
 mod back_tests {
     use super::*;
+    use sctk_adwaita::theme::Color;
+
+    const TITLE: f64 = 35.0;
+    const W: f64 = BACK_WIDTH as f64;
 
     fn shown() -> PressState {
         let mut s = PressState::default();
-        s.set_visible(true);
+        s.set_bounds(W, TITLE);
         s
     }
 
@@ -1039,12 +1396,296 @@ mod back_tests {
         s.dispatch(ButtonEvent::TouchDown { id, at, on_button: true, others })
     }
 
+    // niri layout/resize_handle.rs: GRIP_SIZE 10, GRIP_INSET 5, HIT_SIZE 30,
+    // top-left grip center (10, 10) at top_inset 0, clamped to the tile. The
+    // resulting top-left touch area is x[0,25) y[0,25).
+    const NIRI_GRIP_SIZE: f64 = 10.0;
+    const NIRI_GRIP_INSET: f64 = 5.0;
+    const NIRI_HIT_SIZE: f64 = 30.0;
+    const NIRI_TOP_INSET: f64 = 0.0;
+    const NIRI_VISIBLE_GRIP_RIGHT: f64 = NIRI_GRIP_INSET + NIRI_GRIP_SIZE;
+
+    fn niri_top_left_grip_hit(window: (f64, f64), pos: (f64, f64)) -> bool {
+        let center_x = NIRI_GRIP_INSET + NIRI_GRIP_SIZE / 2.0;
+        let center_y = NIRI_TOP_INSET + NIRI_GRIP_INSET + NIRI_GRIP_SIZE / 2.0;
+        let x0 = (center_x - NIRI_HIT_SIZE / 2.0).max(0.0);
+        let x1 = (center_x + NIRI_HIT_SIZE / 2.0).min(window.0.max(x0));
+        let y_min = NIRI_TOP_INSET.min(window.1).max(0.0);
+        let y0 = (center_y - NIRI_HIT_SIZE / 2.0).max(y_min);
+        let y1 = (center_y + NIRI_HIT_SIZE / 2.0).min(window.1.max(y0));
+        pos.0 >= x0 && pos.0 < x1 && pos.1 >= y0 && pos.1 < y1
+    }
+
+    #[test]
+    fn niri_grip_criterion_matches_the_measured_corner() {
+        for pos in [(0.0, 0.0), (10.0, 10.0), (24.99, 17.5), (10.0, 24.99)] {
+            assert!(niri_top_left_grip_hit((762.0, 941.0), pos), "{pos:?}");
+        }
+        for pos in [(25.0, 17.5), (30.0, 17.5), (10.0, 25.0), (0.0, 25.0)] {
+            assert!(!niri_top_left_grip_hit((762.0, 941.0), pos), "{pos:?}");
+        }
+    }
+
+    #[test]
+    fn back_rect_hugs_left_and_top_edges() {
+        let rect = back_rect(762, 35, 3).expect("fits");
+        assert_eq!(rect, BackRect { x: 0, y: 0, width: 60, height: 35 });
+        assert_eq!(rect.position((0, -35)), (0, -35));
+        assert_eq!(rect.position((0, -35)).1 + rect.height as i32, 0);
+        assert_eq!(rect.position((0, -35)).0, 0);
+        let (cx, cy) = chevron_center(f64::from(rect.width), f64::from(rect.height));
+        assert_eq!((cx, cy), (30.0, 17.5));
+    }
+
+    #[test]
+    fn chevron_center_clears_niri_grip_and_is_balanced_for_every_visible_width() {
+        for buttons in 0..=3 {
+            for window_width in 0..=500 {
+                let Some(rect) = back_rect(window_width, 35, buttons) else {
+                    continue;
+                };
+                let (cx, cy) = chevron_center(f64::from(rect.width), f64::from(rect.height));
+                assert!(cx > 25.0, "width={} center={cx}", rect.width);
+                assert!(cx > NIRI_VISIBLE_GRIP_RIGHT);
+                assert_eq!(cx, f64::from(rect.width) - cx, "left/right slide-off balanced");
+                assert!(
+                    !niri_top_left_grip_hit((f64::from(window_width), 600.0), (cx, cy)),
+                    "window_width={window_width} buttons={buttons} rect={rect:?} center=({cx},{cy})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn back_rect_shrinks_before_right_buttons_then_hides() {
+        assert_eq!(back_rect(400, 35, 3).unwrap().width, 60);
+        assert_eq!(back_rect(169, 35, 3).unwrap().width, 60);
+        assert_eq!(back_rect(168, 35, 3).unwrap().width, 59);
+        assert_eq!(back_rect(163, 35, 3).unwrap().width, 54);
+        assert_eq!(back_rect(162, 35, 3), None);
+        assert_eq!(back_rect(160, 35, 3), None);
+        assert_eq!(back_rect(100, 35, 3), None);
+        assert_eq!(back_rect(0, 35, 3), None);
+        assert_eq!(back_rect(400, 0, 3), None, "hidden title bar hides the button");
+    }
+
+    #[test]
+    fn back_rect_never_overlaps_right_buttons_or_leaves_no_drag_gap() {
+        for buttons in 0..=3 {
+            let span = right_buttons_span(buttons);
+            for width in 0..=500 {
+                let Some(rect) = back_rect(width, 35, buttons) else {
+                    continue;
+                };
+                assert_eq!((rect.x, rect.y), (0, 0));
+                assert_eq!(rect.height, 35);
+                assert!(rect.width >= BACK_MIN_WIDTH && rect.width <= BACK_WIDTH);
+                assert!(rect.width <= width);
+                let back_end = rect.width;
+                if buttons > 0 {
+                    let right_start = width.saturating_sub(span);
+                    assert!(back_end + BACK_GAP <= right_start, "width={width} buttons={buttons}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn right_button_capabilities_follow_sctk_adwaita() {
+        use smithay_client_toolkit::reexports::csd_frame::WindowManagerCapabilities as Caps;
+        assert_eq!(right_button_count(None), 3);
+        assert_eq!(right_button_count(Some(Caps::all())), 3);
+        assert_eq!(right_button_count(Some(Caps::WINDOW_MENU)), 1);
+        assert_eq!(right_button_count(Some(Caps::MAXIMIZE)), 2);
+        assert_eq!(right_button_count(Some(Caps::MINIMIZE)), 2);
+        assert_eq!(right_buttons_span(0), 0);
+        assert_eq!(right_buttons_span(1), 29);
+        assert_eq!(right_buttons_span(2), 66);
+        assert_eq!(right_buttons_span(3), 103);
+        assert_eq!(back_rect(100, 35, 1).unwrap().width, 60);
+        assert_eq!(back_rect(130, 35, 2).unwrap().width, 58);
+        assert_eq!(back_rect(100, 35, 2), None);
+        assert_eq!(back_rect(170, 35, 3).unwrap().width, 60);
+        assert_eq!(back_rect(160, 35, 3), None);
+    }
+
+    #[test]
+    fn fractional_scale_matches_title_bar_ceil() {
+        for (scale_120, expected) in [
+            (0, 1),
+            (120, 1),
+            (135, 2),
+            (150, 2),
+            (180, 2),
+            (240, 2),
+            (300, 3),
+            (360, 3),
+            (480, 4),
+        ] {
+            assert_eq!(buffer_scale(scale_120), expected, "scale_120={scale_120}");
+        }
+    }
+
+    #[test]
+    fn paint_draws_centered_circular_chip_and_never_paints_the_corner_grip() {
+        let background = Color::from_rgba8(0xff, 0xff, 0xff, 0xff);
+        let icon = Color::from_rgba8(0, 0, 0, 0xff);
+        for width in [BACK_MIN_WIDTH, BACK_WIDTH] {
+            for scale in [1_u32, 2, 3] {
+                let scale_f = f64::from(scale);
+                let pixel_width = width as usize * scale as usize;
+                let pixel_height = 35 * scale as usize;
+                let stride = pixel_width * 4;
+                let (want_x, want_y) = chevron_center(f64::from(width), 35.0);
+                let mut canvas = vec![0xaa; stride * pixel_height];
+                paint(
+                    &mut canvas,
+                    pixel_width,
+                    pixel_height,
+                    stride,
+                    f64::from(width),
+                    35.0,
+                    scale,
+                    ButtonColors { background, icon },
+                );
+                let (mut min_x, mut max_x, mut min_y, mut max_y) =
+                    (usize::MAX, 0_usize, usize::MAX, 0_usize);
+                let mut white = 0_usize;
+                let mut chevron = 0_usize;
+                for y in 0..pixel_height {
+                    for x in 0..pixel_width {
+                        let logical_x = (x as f64 + 0.5) / scale_f;
+                        let logical_y = (y as f64 + 0.5) / scale_f;
+                        let px = &canvas[y * stride + x * 4..y * stride + x * 4 + 4];
+                        if logical_x < NIRI_VISIBLE_GRIP_RIGHT
+                            && logical_y < NIRI_VISIBLE_GRIP_RIGHT
+                        {
+                            assert_eq!(
+                                px,
+                                &[0, 0, 0, 0],
+                                "chip overlaps the visible corner grip at \
+                                 width={width} scale={scale} ({logical_x},{logical_y})"
+                            );
+                        }
+                        if px[3] > 0 {
+                            let dx = logical_x - want_x;
+                            let dy = logical_y - want_y;
+                            assert!(
+                                (dx * dx + dy * dy).sqrt() <= BUTTON_RADIUS + 1.0,
+                                "painted pixel outside the circular chip at \
+                                 width={width} scale={scale} ({logical_x},{logical_y})"
+                            );
+                        }
+                        if *px == [0xff, 0xff, 0xff, 0xff] {
+                            white += 1;
+                        }
+                        // The chip is opaque white; the black chevron blended over
+                        // it leaves opaque, darker gray pixels inside the circle.
+                        if px[3] == 0xff && px[0] == px[1] && px[1] == px[2] && px[0] < 0xff {
+                            chevron += 1;
+                            min_x = min_x.min(x);
+                            max_x = max_x.max(x);
+                            min_y = min_y.min(y);
+                            max_y = max_y.max(y);
+                        }
+                    }
+                }
+                assert!(white > 0, "circular chip drawn at width={width} scale={scale}");
+                assert!(chevron > 0, "chevron drawn at width={width} scale={scale}");
+                let drawn_x = (min_x + max_x + 1) as f64 / 2.0 / scale_f;
+                let drawn_y = (min_y + max_y + 1) as f64 / 2.0 / scale_f;
+                assert!(
+                    (drawn_x - want_x).abs() <= 0.75 && (drawn_y - want_y).abs() <= 0.75,
+                    "chevron off-center at width={width} scale={scale}: \
+                     drawn=({drawn_x},{drawn_y}) want=({want_x},{want_y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn paint_uses_premultiplied_bgra_for_wl_shm() {
+        let background = Color::from_rgba8(200, 100, 50, 255);
+        let icon = Color::from_rgba8(10, 20, 30, 255);
+        // Wide enough that both the idle background and centre chevron hit
+        // fully covered pixels at 3x.
+        let width = BACK_WIDTH as usize;
+        let height = 35;
+        let scale = 3;
+        let pixel_width = width * scale;
+        let pixel_height = height * scale;
+        let stride = pixel_width * 4;
+        let mut canvas = vec![0u8; stride * pixel_height];
+        paint(
+            &mut canvas,
+            pixel_width,
+            pixel_height,
+            stride,
+            width as f64,
+            height as f64,
+            scale as u32,
+            ButtonColors { background, icon },
+        );
+        let pixels: Vec<&[u8]> = canvas.chunks_exact(4).collect();
+        assert!(pixels.contains(&&[50, 100, 200, 255][..]), "background is B,G,R,A");
+        assert!(pixels.contains(&&[30, 20, 10, 255][..]), "icon is B,G,R,A");
+        assert!(pixels.iter().any(|px| *px == [0, 0, 0, 0]));
+    }
+
     #[test]
     fn every_corner_of_the_box_still_taps() {
-        for at in [(0.0, 0.0), (31.9, 0.0), (0.0, 31.9), (31.9, 31.9), (16.0, 16.0)] {
+        for at in [(0.0, 0.0), (59.9, 0.0), (0.0, 34.9), (59.9, 34.9), (30.0, 17.5)] {
             let mut s = shown();
             assert_eq!(press_pointer(&mut s, at), ButtonAction::Consume);
             assert_eq!(release_pointer(&mut s, at, true), ButtonAction::SendBack, "{at:?}");
+        }
+    }
+
+    #[test]
+    fn center_tap_and_balanced_slide_off_start_from_the_chevron_centre() {
+        for width in [BACK_MIN_WIDTH, BACK_WIDTH] {
+            let box_w = f64::from(width);
+            let (cx, cy) = chevron_center(box_w, TITLE);
+            assert_eq!(cx, box_w - cx, "left/right slide-off distances equal");
+            let fresh = || {
+                let mut s = PressState::default();
+                s.set_bounds(box_w, TITLE);
+                s
+            };
+            let mut tap = fresh();
+            assert_eq!(press_pointer(&mut tap, (cx, cy)), ButtonAction::Consume);
+            assert_eq!(release_pointer(&mut tap, (cx, cy), true), ButtonAction::SendBack);
+
+            let mut right = fresh();
+            let right_off = (box_w + SLOP + 1.0, cy);
+            assert_eq!(press_pointer(&mut right, (cx, cy)), ButtonAction::Consume);
+            assert_eq!(
+                motion_pointer(&mut right, right_off, true),
+                ButtonAction::Consume
+            );
+            assert_eq!(
+                release_pointer(&mut right, right_off, true),
+                ButtonAction::Consume,
+                "a slide off from the centre cancels without BACK"
+            );
+
+            let mut left = fresh();
+            let left_off = (-SLOP - 1.0, cy);
+            assert_eq!(press_pointer(&mut left, (cx, cy)), ButtonAction::Consume);
+            assert_eq!(
+                motion_pointer(&mut left, left_off, true),
+                ButtonAction::Consume
+            );
+            assert_eq!(
+                release_pointer(&mut left, left_off, true),
+                ButtonAction::Consume,
+                "the symmetric slide off cancels without BACK"
+            );
+            assert_eq!(
+                (right_off.0 - cx).abs(),
+                (cx - left_off.0).abs(),
+                "left and right slide-off travel are balanced"
+            );
         }
     }
 
@@ -1068,8 +1709,8 @@ mod back_tests {
     fn a_held_press_released_off_the_button_never_sends() {
         let mut s = shown();
         assert_eq!(press_pointer(&mut s, (16.0, 16.0)), ButtonAction::Consume);
-        assert_eq!(motion_pointer(&mut s, (40.0, 16.0), false), ButtonAction::Consume);
-        assert_eq!(release_pointer(&mut s, (40.0, 16.0), false), ButtonAction::Consume);
+        assert_eq!(motion_pointer(&mut s, (60.0, 16.0), false), ButtonAction::Consume);
+        assert_eq!(release_pointer(&mut s, (60.0, 16.0), false), ButtonAction::Consume);
         assert!(!s.armed());
     }
 
@@ -1088,12 +1729,37 @@ mod back_tests {
 
     #[test]
     fn slop_is_not_a_hit_box_on_release() {
-        for at in [(-1.0, 16.0), (32.0, 16.0), (16.0, -1.0), (16.0, 32.0)] {
+        for at in [(-1.0, 17.5), (60.0, 17.5), (30.0, -1.0), (30.0, 35.0)] {
             let mut s = shown();
-            assert_eq!(press_pointer(&mut s, (16.0, 16.0)), ButtonAction::Consume);
+            assert_eq!(press_pointer(&mut s, (30.0, 17.5)), ButtonAction::Consume);
             assert_eq!(motion_pointer(&mut s, at, true), ButtonAction::Consume, "still armed in the slop");
             assert_eq!(release_pointer(&mut s, at, true), ButtonAction::Consume, "release {at:?}");
         }
+    }
+
+    #[test]
+    fn hits_stop_at_the_edge_of_the_box() {
+        for at in [(-0.1, 17.5), (60.0, 17.5), (30.0, -0.1), (30.0, 35.0)] {
+            let mut s = shown();
+            assert_eq!(press_pointer(&mut s, at), ButtonAction::Consume);
+            assert!(!s.armed(), "outside the box must not arm at {at:?}");
+            assert_eq!(release_pointer(&mut s, at, true), ButtonAction::Consume);
+        }
+    }
+
+    #[test]
+    fn a_resize_changing_the_box_drops_the_press() {
+        let mut s = shown();
+        assert_eq!(press_pointer(&mut s, (10.0, 10.0)), ButtonAction::Consume);
+        s.set_bounds(40.0, TITLE);
+        assert!(!s.armed());
+        assert_eq!(release_pointer(&mut s, (10.0, 10.0), true), ButtonAction::Consume);
+        // Same box on a repeated configure keeps a press alive.
+        let mut s = shown();
+        assert_eq!(press_pointer(&mut s, (10.0, 10.0)), ButtonAction::Consume);
+        s.set_bounds(W, TITLE);
+        assert!(s.armed());
+        assert_eq!(release_pointer(&mut s, (10.0, 10.0), true), ButtonAction::SendBack);
     }
 
     #[test]
@@ -1204,7 +1870,7 @@ mod back_tests {
     fn hiding_cancels_and_never_re_arms() {
         let mut s = shown();
         assert_eq!(press_pointer(&mut s, (10.0, 10.0)), ButtonAction::Consume);
-        s.set_visible(false);
+        s.hide();
         assert!(!s.armed());
         assert_eq!(release_pointer(&mut s, (10.0, 10.0), true), ButtonAction::Consume);
         assert_eq!(press_pointer(&mut s, (10.0, 10.0)), ButtonAction::Consume);
@@ -1225,8 +1891,10 @@ mod back_tests {
 
     #[test]
     fn placement_is_parent_space_while_hits_are_local() {
-        let (x, y) = back_origin((8, -35));
-        assert!(x >= 8 + 30 && y >= -35 && y + BACK_SIZE as i32 <= 0);
+        let rect = back_rect(400, 35, 3).unwrap();
+        let (x, y) = rect.position((8, -35));
+        assert_eq!((x, y), (8, -35));
+        assert!(y + rect.height as i32 <= 0);
         let mut s = shown();
         assert_eq!(press_pointer(&mut s, (4.0, 4.0)), ButtonAction::Consume);
         assert_eq!(release_pointer(&mut s, (4.0, 4.0), true), ButtonAction::SendBack);

@@ -62,6 +62,18 @@ android_app {
 }
 
 android_app {
+    name: "DroidloomHostOpen",
+    manifest: "android/framework/droidloom-hostopen/AndroidManifest.xml",
+    srcs: ["android/framework/droidloom-hostopen/src/**/*.java"],
+    sdk_version: "37",
+    min_sdk_version: "31",
+    certificate: "testkey",
+    use_resource_processor: false,
+    optimize: { enabled: false },
+    lint: { enabled: false },
+}
+
+android_app {
     name: "DroidloomSystemUI",
     manifest: "android/framework/droidloom-systemui/AndroidManifest.xml",
     srcs: ["android/framework/droidloom-systemui/src/**/*.java",

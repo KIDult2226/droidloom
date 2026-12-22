@@ -277,6 +277,18 @@ impl ViewColour {
         }
     }
 
+    /// A hidden view remains mapped as a transparent pixel. Its old image
+    /// description must not keep a fullscreen surface tree in HDR mode.
+    pub(super) fn hide(&mut self) {
+        if self.serial != 0 {
+            if let Some(manager) = &self.management {
+                manager.unset_image_description();
+            }
+            self.serial = 0;
+        }
+        self.clear_representation();
+    }
+
     /// Unset the YCbCr matrix, before the surface shows an RGB pixel.
     pub(super) fn clear_representation(&mut self) {
         if let Some(r) = self.representation.take() {

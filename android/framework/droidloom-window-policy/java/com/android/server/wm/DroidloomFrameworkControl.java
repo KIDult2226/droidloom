@@ -3,6 +3,7 @@ package com.android.server.wm;
 
 import android.content.BroadcastReceiver;
 import android.app.ActivityManager;
+import android.content.ClipData;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
@@ -51,6 +52,15 @@ public final class DroidloomFrameworkControl {
                 Intent.ACTION_EXTERNAL_APPLICATIONS_AVAILABLE, Intent.ACTION_EXTERNAL_APPLICATIONS_UNAVAILABLE,
                 Intent.ACTION_PACKAGES_SUSPENDED, Intent.ACTION_PACKAGES_UNSUSPENDED}) configuration.addAction(action);
         service.mContext.registerReceiver(changes, configuration, Context.RECEIVER_NOT_EXPORTED);
+        IntentFilter hostDrag = new IntentFilter(DroidloomTaskBackend.HOST_DRAG_ACTION);
+        service.mContext.registerReceiver(new BroadcastReceiver() {
+            @Override public void onReceive(Context context, Intent intent) {
+                ClipData clip = intent.getParcelableExtra("clip", ClipData.class);
+                long task = intent.getLongExtra("task", -1);
+                if (clip != null && task > 0) backend.dispatchHostDrag(task, clip);
+            }
+        }, hostDrag, android.Manifest.permission.STATUS_BAR_SERVICE, null,
+                Context.RECEIVER_EXPORTED);
         Thread worker = new Thread(this::serve, "DroidloomRPC");
         worker.setDaemon(true); worker.start(); started = true;
         SystemProperties.set("sys.droidloom.framework_ready", "1");

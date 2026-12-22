@@ -8,6 +8,8 @@ import static android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON;
 import android.app.ActivityManager;
 import android.app.ActivityOptions;
 import android.app.WaitResult;
+import android.content.ClipData;
+import android.content.ClipDescription;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
@@ -21,11 +23,17 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Process;
+import android.os.RemoteException;
 import android.os.SystemProperties;
 import android.os.SystemClock;
+import android.os.UserHandle;
 import android.util.Slog;
+import android.view.DragEvent;
+import android.view.IWindow;
 import android.view.SurfaceControl;
+import android.view.View;
 import android.view.WindowInsets;
+import com.android.internal.view.IDragAndDropPermissions;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.IdentityHashMap;
@@ -389,6 +397,80 @@ final class DroidloomTaskBackend {
             }
         }
         schedule();
+    }
+
+    static final String HOST_DRAG_ACTION = "com.android.droidloom.action.HOST_DRAG";
+
+    /**
+     * Deliver a host drag-and-drop as a native Android DragEvent to the top
+     * window of a task. The ClipData is owned by SystemUI; DragAndDropPermissions
+     * grants the target URI read access when its OnDragListener requests it.
+     */
+    void dispatchHostDrag(long taskId, ClipData data) {
+        if (!ENABLED || taskId <= 0 || data == null) return;
+        mWorker.post(() -> dispatchHostDragOnWorker(taskId, data));
+    }
+
+    private void dispatchHostDragOnWorker(long taskId, ClipData data) {
+        final IWindow client;
+        final String targetPackage;
+        final int displayId;
+        final int targetUser;
+        final float x;
+        final float y;
+        synchronized (mService.mGlobalLock) {
+            final Task task = mService.mRootWindowContainer.anyTaskForId((int) taskId,
+                    RootWindowContainer.MATCH_ATTACHED_TASK_ONLY);
+            if (task == null || !task.isAttached() || task.mUserId != 0
+                    || task.getDisplayId() != 0 || !task.isLeafTask()
+                    || !task.isActivityTypeStandard() || task.realActivity == null) return;
+            final ActivityRecord top = task.getTopNonFinishingActivity();
+            final WindowState window = top == null ? null : top.findMainWindow();
+            if (window == null || window.mClient == null) return;
+            client = window.mClient;
+            targetPackage = window.getOwningPackage();
+            displayId = window.getDisplayId();
+            targetUser = UserHandle.getUserId(window.getOwningUid());
+            final Rect bounds = task.getBounds();
+            x = Math.max(1f, bounds.width() / 2f);
+            y = Math.max(1f, bounds.height() / 2f);
+        }
+        final int sourceUid;
+        try {
+            sourceUid = mService.mContext.getPackageManager().getPackageUid(
+                    "com.android.systemui", 0);
+        } catch (Exception error) {
+            Slog.w(TAG, "Host drag: SystemUI package unavailable", error);
+            return;
+        }
+        final ClipDescription description = data.getDescription();
+        final DragAndDropPermissionsHandler permissions = new DragAndDropPermissionsHandler(
+                mService.mGlobalLock, data, sourceUid, targetPackage,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION, 0 /* source user */, targetUser);
+        final int flags = View.DRAG_FLAG_GLOBAL | View.DRAG_FLAG_GLOBAL_URI_READ;
+        Slog.d(TAG, "Dispatching host drag to task " + taskId + " package " + targetPackage);
+        sendHostDragEvent(client, DragEvent.ACTION_DRAG_STARTED, x, y, displayId, flags,
+                description, data, null);
+        sendHostDragEvent(client, DragEvent.ACTION_DRAG_LOCATION, x, y, displayId, flags,
+                description, data, null);
+        sendHostDragEvent(client, DragEvent.ACTION_DROP, x, y, displayId, flags,
+                description, data, permissions);
+        mWorker.postDelayed(() -> sendHostDragEvent(client, DragEvent.ACTION_DRAG_ENDED,
+                x, y, displayId, flags, null, null, null), 150);
+    }
+
+    private void sendHostDragEvent(IWindow client, int action, float x, float y, int displayId,
+            int flags, ClipDescription description, ClipData data,
+            IDragAndDropPermissions permissions) {
+        DragEvent event = DragEvent.obtain(action, x, y, 0f, 0f, displayId, flags, null,
+                description, data, null, permissions, true);
+        try {
+            client.dispatchDragEvent(event);
+        } catch (RemoteException error) {
+            Slog.w(TAG, "Host drag: dispatch failed", error);
+        } finally {
+            event.recycle();
+        }
     }
 
     /**

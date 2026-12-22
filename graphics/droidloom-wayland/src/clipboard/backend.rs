@@ -82,13 +82,11 @@ impl Backend {
         } else {
             None
         };
-        let core = if ext.is_none() && wlr.is_none() {
-            globals.bind(qh, 1..=3, ()).ok()
-        } else {
-            None
-        };
+        // Core data_device is also needed for drag-and-drop even when
+        // clipboard selection is served by ext/wlr data-control.
+        let core = globals.bind(qh, 1..=3, ()).ok();
         eprintln!(
-            "Droidloom clipboard backend: {}",
+            "Droidloom clipboard backend: {} (dnd={})",
             if ext.is_some() {
                 "ext-data-control"
             } else if wlr.is_some() {
@@ -97,7 +95,8 @@ impl Backend {
                 "core (keyboard focus required)"
             } else {
                 "unavailable"
-            }
+            },
+            if core.is_some() { "core" } else { "unavailable" }
         );
         Self {
             core,
@@ -111,16 +110,24 @@ impl Backend {
     pub fn background(&self) -> bool {
         self.ext.is_some() || self.wlr.is_some()
     }
+    pub fn core_selection(&self) -> bool {
+        self.ext.is_none() && self.wlr.is_none()
+    }
     pub fn seat(&mut self, seat: &wl_seat::WlSeat, qh: &QueueHandle<App>) {
-        if self.core_device.is_some() || self.ext_device.is_some() || self.wlr_device.is_some() {
-            return;
+        if self.ext_device.is_none() {
+            if let Some(m) = &self.ext {
+                self.ext_device = Some(m.get_data_device(seat, qh, ()));
+            }
         }
-        if let Some(m) = &self.ext {
-            self.ext_device = Some(m.get_data_device(seat, qh, ()));
-        } else if let Some(m) = &self.wlr {
-            self.wlr_device = Some(m.get_data_device(seat, qh, ()));
-        } else if let Some(m) = &self.core {
-            self.core_device = Some(m.get_data_device(seat, qh, ()));
+        if self.wlr_device.is_none() && self.ext.is_none() {
+            if let Some(m) = &self.wlr {
+                self.wlr_device = Some(m.get_data_device(seat, qh, ()));
+            }
+        }
+        if self.core_device.is_none() {
+            if let Some(m) = &self.core {
+                self.core_device = Some(m.get_data_device(seat, qh, ()));
+            }
         }
     }
     pub fn publish(
@@ -240,11 +247,23 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
     ) {
         match event {
             wl_data_device::Event::Selection { id } => {
-                state.clipboard.selection(id.map(Offer::Core))
+                state.clipboard.selection_core(id.map(Offer::Core))
             }
             wl_data_device::Event::Enter {
-                id: Some(offer), ..
-            } => offer.destroy(),
+                serial,
+                surface,
+                id,
+                ..
+            } => {
+                let target = state.task_for_surface(&surface);
+                let android_task = target
+                    .and_then(|object| state.tasks.get(&object))
+                    .and_then(|task| task.android_task);
+                state.clipboard.dnd_enter(target, android_task, serial, id);
+            }
+            wl_data_device::Event::Leave => state.clipboard.dnd_leave(),
+            wl_data_device::Event::Motion { .. } => {}
+            wl_data_device::Event::Drop => state.clipboard.dnd_drop(),
             _ => {}
         }
     }
