@@ -4446,6 +4446,10 @@ fn run() -> Result<(), PresenterError> {
     // The async reactor may be created synchronously by Bridge::start.
     droidloom_cpu_placement::current(droidloom_cpu_placement::Role::Background);
     let host_grants = activation::HostGrants::default();
+    let _host_grant_server = activation::HostGrantServer::start(
+        socket_path.with_file_name("activation.sock"),
+        host_grants.clone(),
+    )?;
     let notifications = notifications::Bridge::start(
         socket_path.with_file_name("notifications.sock"),
         host_grants.clone(),

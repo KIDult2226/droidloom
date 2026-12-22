@@ -3,6 +3,13 @@ use crate::{App, TaskObjectId};
 use smithay_client_toolkit::shell::WaylandSurface;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs, io,
+    io::{Read, Write},
+    os::unix::{
+        fs::{FileTypeExt, PermissionsExt},
+        net::{UnixListener, UnixStream},
+    },
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -26,9 +33,10 @@ pub(super) struct Activation {
 /// Matches Denial's activation token lifetime.
 const HOST_GRANT_LIFETIME: Duration = Duration::from_secs(10);
 
-/// Activation tokens the host shell handed over with a notification tap, by
-/// Android package. The notification bridge stores one before it forwards the
-/// tap to Android; the task Android then brings forward spends it.
+/// Activation tokens the host shell handed over, by Android package. The
+/// notification bridge stores one before it forwards a tap to Android, and the
+/// launcher control client stores the compositor token from a desktop launch;
+/// the task Android brings forward then spends it.
 #[derive(Clone, Default)]
 pub(crate) struct HostGrants(Arc<Mutex<BTreeMap<String, (String, Instant)>>>);
 
@@ -49,6 +57,93 @@ impl HostGrants {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+}
+
+const MAX_HOST_GRANT_BYTES: usize = 4096;
+const MAX_ACTIVATION_TOKEN: usize = 1024;
+
+/// Receives launcher activation grants from `droidloomctl`.
+///
+/// The desktop shell hands each launched process an `XDG_ACTIVATION_TOKEN`.
+/// `droidloomctl` forwards it here because the host window is created by this
+/// long-lived presenter process, not by the launched process.
+pub(crate) struct HostGrantServer {
+    path: PathBuf,
+}
+
+impl HostGrantServer {
+    pub(crate) fn start(path: PathBuf, grants: HostGrants) -> io::Result<Self> {
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_socket() => fs::remove_file(&path)?,
+            Ok(_) => return Err(io::Error::other("host activation endpoint is not a socket")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+        let listener = UnixListener::bind(&path)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        std::thread::Builder::new()
+            .name("droidloom-host-grants".into())
+            .spawn(move || {
+                droidloom_cpu_placement::current(droidloom_cpu_placement::Role::Background);
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else {
+                        continue;
+                    };
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+                    let Some((package, token)) = read_host_grant(&mut stream) else {
+                        continue;
+                    };
+                    grants.grant(&package, token);
+                    let _ = stream.write_all(b"ok");
+                }
+            })?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for HostGrantServer {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn read_host_grant(stream: &mut UnixStream) -> Option<(String, String)> {
+    let mut bytes = Vec::new();
+    let mut chunk = [0_u8; 256];
+    while bytes.len() <= MAX_HOST_GRANT_BYTES {
+        let read = stream.read(&mut chunk).ok()?;
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+        if bytes.iter().filter(|&&byte| byte == b'\n').count() >= 2 {
+            break;
+        }
+    }
+    if bytes.len() > MAX_HOST_GRANT_BYTES {
+        return None;
+    }
+    parse_host_grant(&bytes)
+}
+
+fn parse_host_grant(bytes: &[u8]) -> Option<(String, String)> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut lines = text.lines();
+    let package = lines.next()?.trim_end_matches('\r');
+    let token = lines.next()?.trim_end_matches('\r');
+    if lines.any(|line| !line.trim().is_empty()) {
+        return None;
+    }
+    let valid_package = !package.is_empty()
+        && package.len() <= 255
+        && package
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+    let valid_token = !token.is_empty()
+        && token.len() <= MAX_ACTIVATION_TOKEN
+        && token.bytes().all(|byte| byte.is_ascii_graphic());
+    (valid_package && valid_token).then(|| (package.to_owned(), token.to_owned()))
 }
 
 #[derive(Default)]
@@ -145,7 +240,7 @@ impl Activation {
                 manager.activate(token, surface);
             }
             eprintln!(
-                "Droidloom used the host's notification activation: task object={} package={app_id}",
+                "Droidloom used the host's activation grant: task object={} package={app_id}",
                 object.0
             );
             return;
@@ -310,6 +405,43 @@ mod tests {
             Some("current".into())
         );
         assert_eq!(tokens.complete(B, second, "duplicate".into()), None);
+    }
+
+    #[test]
+    fn host_grant_input_requires_a_package_and_a_bounded_token() {
+        assert_eq!(
+            parse_host_grant(b"com.example.app\nabc_123\n"),
+            Some(("com.example.app".into(), "abc_123".into()))
+        );
+        assert!(parse_host_grant(b"com.example.app\n").is_none());
+        assert!(parse_host_grant(b"com.example.app\nbad token\n").is_none());
+        assert!(parse_host_grant(b"com.example.app\nline\nsecond\n").is_none());
+        assert!(parse_host_grant(b"bad package\nabc\n").is_none());
+        assert!(
+            parse_host_grant(
+                format!("com.example\n{}\n", "a".repeat(MAX_ACTIVATION_TOKEN + 1)).as_bytes()
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn host_grant_socket_grants_a_launcher_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("activation.sock");
+        let grants = HostGrants::default();
+        let _server = HostGrantServer::start(path.clone(), grants.clone()).unwrap();
+        let mut stream = UnixStream::connect(&path).unwrap();
+        stream
+            .write_all(b"com.example.app\nlaunch-token\n")
+            .unwrap();
+        let mut reply = [0; 2];
+        stream.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"ok");
+        assert_eq!(
+            grants.take("com.example.app").as_deref(),
+            Some("launch-token")
+        );
     }
 
     #[test]

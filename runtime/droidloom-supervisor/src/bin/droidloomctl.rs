@@ -4,8 +4,11 @@
 
 use std::{
     env, fs,
-    io::Write,
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    io::{Read, Write},
+    os::unix::{
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        net::UnixStream,
+    },
     path::PathBuf,
     thread,
     time::{Duration, Instant},
@@ -413,7 +416,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             let launch = matches!(&control_request, ControlRequest::Launch { spec, .. }
                 if spec == &PathBuf::from(DEFAULT_CELL_SPEC));
+            let host_grant = match &control_request {
+                ControlRequest::Launch { package, spec, .. }
+                    if spec == &PathBuf::from(DEFAULT_CELL_SPEC) =>
+                {
+                    env::var("XDG_ACTIVATION_TOKEN")
+                        .ok()
+                        .filter(|token| valid_host_grant(package, token))
+                        .map(|token| (package.clone(), token))
+                }
+                _ => None,
+            };
             with_android(start_stopped && launch, cli.json, &mut || {
+                if let Some((package, token)) = host_grant.as_ref() {
+                    send_host_grant(package, token);
+                }
                 request_with_progress(&cli.socket, &control_request, &mut report)
             })?
         }
@@ -460,6 +477,49 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Err(response.message.into())
     }
+}
+
+const HOST_ACTIVATION_SOCKET: &str = "droidloom/activation.sock";
+
+fn valid_host_grant(package: &str, token: &str) -> bool {
+    !package.is_empty()
+        && package.len() <= 255
+        && package
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        && !token.is_empty()
+        && token.len() <= 1024
+        && token.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+/// Hands the desktop shell's launch token to the user presenter.
+///
+/// The xdg-activation token belongs to the dock click that launched this
+/// process. The Android window is created by the long-lived presenter, so
+/// forwarding it here lets that window take focus (including switching to the
+/// output the user launched it from). Absence of a token is normal for terminal
+/// launches; failure to reach the presenter is not fatal to the launch.
+fn send_host_grant(package: &str, token: &str) -> bool {
+    if !valid_host_grant(package, token) {
+        return false;
+    }
+    let Some(runtime) = env::var_os("XDG_RUNTIME_DIR") else {
+        return false;
+    };
+    let path = PathBuf::from(runtime).join(HOST_ACTIVATION_SOCKET);
+    let Ok(mut stream) = UnixStream::connect(path) else {
+        return false;
+    };
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    if stream
+        .write_all(format!("{package}\n{token}\n").as_bytes())
+        .is_err()
+    {
+        return false;
+    }
+    let mut reply = [0; 2];
+    matches!(stream.read_exact(&mut reply), Ok(()) if &reply == b"ok")
 }
 
 /// The archive travels as a descriptor this client opened, so droidloomd
@@ -829,6 +889,16 @@ fn session_lifecycle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_grants_reject_separators_and_oversized_tokens() {
+        assert!(valid_host_grant("com.example.app", "abc_123"));
+        assert!(!valid_host_grant("com.example.app", ""));
+        assert!(!valid_host_grant("com.example.app", "bad token"));
+        assert!(!valid_host_grant("com.example.app", &"a".repeat(1025)));
+        assert!(!valid_host_grant("bad\npackage", "abc"));
+        assert!(!valid_host_grant("", "abc"));
+    }
 
     #[test]
     fn density_file_follows_xdg_config_home_then_home() {
