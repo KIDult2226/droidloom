@@ -100,6 +100,7 @@ pub enum Message {
     Begin { clip: Description },
     End { id: String },
     Ack { id: String },
+    PasteAfterDrop { id: String },
     DragResult { id: String, accepted: bool },
     TargetHover { id: String, task: u64, x: f64, y: f64 },
     TargetLeave { id: String },

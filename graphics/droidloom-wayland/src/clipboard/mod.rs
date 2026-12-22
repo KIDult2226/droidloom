@@ -208,6 +208,7 @@ pub(super) struct Clipboard {
     dnd: Option<DndOffer>,
     dnd_sequence: u64,
     paste_after_import: Option<(String, TaskObjectId)>,
+    late_paste_import: Option<(String, TaskObjectId)>,
     paste_ready: Option<TaskObjectId>,
     drag: drag::DragBridge,
     drag_serial: Option<u32>,
@@ -294,6 +295,7 @@ impl Clipboard {
             dnd: None,
             dnd_sequence: 0,
             paste_after_import: None,
+            late_paste_import: None,
             paste_ready: None,
             drag,
             drag_serial: None,
@@ -697,6 +699,7 @@ impl Clipboard {
         self.publish_pending = false;
         self.awaiting = None;
         self.paste_after_import = None;
+        self.late_paste_import = None;
         self.paste_ready = None;
         self.pending_since = Some(Instant::now());
         self.outbound(Outbound::Sync(self.revision));
@@ -860,13 +863,17 @@ impl Clipboard {
                 }
                 Event::Dropped(target, Ok(clip)) => {
                     // File/image drops carry their Android task id and are
-                    // delivered as a native DragEvent by ClipboardBridge; only
-                    // plain text drops are pasted with Ctrl+V after the ack.
-                    self.paste_after_import = if clip.description.drag_task.is_some() {
-                        None
+                    // delivered as a native DragEvent by ClipboardBridge; image
+                    // drops that the target never reads may request a deferred
+                    // Ctrl+V, while plain text drops paste after the ack.
+                    let id = clip.description.id.clone();
+                    if clip.description.drag_task.is_some() {
+                        self.paste_after_import = None;
+                        self.late_paste_import = Some((id, target));
                     } else {
-                        Some((clip.description.id.clone(), target))
-                    };
+                        self.paste_after_import = Some((id, target));
+                        self.late_paste_import = None;
+                    }
                     self.paste_ready = None;
                     self.import(clip);
                 }
@@ -885,6 +892,7 @@ impl Clipboard {
                     clip.description.base = self.revision;
                     self.awaiting = None;
                     self.paste_after_import = None;
+                    self.late_paste_import = None;
                     self.paste_ready = None;
                     self.pending_since = None;
                     self.current = Some(Arc::new(clip));
@@ -904,10 +912,23 @@ impl Clipboard {
                         }
                     }
                 }
+                Event::Android(connection, Received::Message(Message::PasteAfterDrop { id }))
+                    if connection == self.connection =>
+                {
+                    if self
+                        .late_paste_import
+                        .as_ref()
+                        .is_some_and(|(pending, _)| pending == &id)
+                        && let Some((_, target)) = self.late_paste_import.take()
+                    {
+                        self.paste_ready = Some(target);
+                    }
+                }
                 Event::Disconnected(connection) if connection == self.connection => {
                     self.peer = None;
                     self.awaiting = None;
                     self.paste_after_import = None;
+                    self.late_paste_import = None;
                     self.paste_ready = None;
                     self.pending_since = None;
                     eprintln!("Droidloom clipboard: Android disconnected");

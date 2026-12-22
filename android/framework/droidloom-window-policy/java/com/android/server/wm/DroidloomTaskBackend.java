@@ -7,6 +7,7 @@ import static android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON;
 
 import android.app.ActivityManager;
 import android.app.ActivityOptions;
+import android.app.UriGrantsManager;
 import android.app.WaitResult;
 import android.content.ClipData;
 import android.content.ClipDescription;
@@ -34,6 +35,8 @@ import android.view.SurfaceControl;
 import android.view.View;
 import android.view.WindowInsets;
 import com.android.internal.view.IDragAndDropPermissions;
+import com.android.server.LocalServices;
+import com.android.server.uri.UriGrantsManagerInternal;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.IdentityHashMap;
@@ -469,6 +472,34 @@ final class DroidloomTaskBackend {
             return;
         }
         final ClipDescription description = data.getDescription();
+        // Some targets release the event's DragAndDropPermissions after opening
+        // the file but still query metadata afterwards. Keep an independent
+        // read grant alive briefly so URI-based drops work for those apps too;
+        // the regular handler below still governs the event-scoped grant.
+        final ArrayList<Uri> uris = new ArrayList<>();
+        data.collectUris(uris);
+        final UriGrantsManagerInternal uriGrants =
+                LocalServices.getService(UriGrantsManagerInternal.class);
+        if (uriGrants != null && !uris.isEmpty()) {
+            final IBinder uriOwner = uriGrants.newUriPermissionOwner("droidloom-host-drag");
+            for (Uri uri : uris) {
+                try {
+                    UriGrantsManager.getService().grantUriPermissionFromOwner(
+                            uriOwner, sourceUid, targetPackage, uri,
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION, 0, targetUser);
+                } catch (Exception error) {
+                    Slog.w(TAG, "Host drag: URI grant failed", error);
+                }
+            }
+            mWorker.postDelayed(() -> {
+                try {
+                    uriGrants.revokeUriPermissionFromOwner(uriOwner, null,
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION, 0);
+                } catch (Exception error) {
+                    Slog.w(TAG, "Host drag: URI revoke failed", error);
+                }
+            }, 30_000);
+        }
         final DragAndDropPermissionsHandler permissions = new DragAndDropPermissionsHandler(
                 mService.mGlobalLock, data, sourceUid, targetPackage,
                 Intent.FLAG_GRANT_READ_URI_PERMISSION, 0 /* source user */, targetUser);

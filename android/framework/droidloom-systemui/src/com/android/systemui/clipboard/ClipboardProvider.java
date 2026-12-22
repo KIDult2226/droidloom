@@ -16,18 +16,21 @@ import java.util.List;
 public final class ClipboardProvider extends ContentProvider {
     static final String AUTHORITY = "com.android.systemui.droidloom.clipboard";
     private static ClipboardBridge.Stored current;
+    private static volatile String openedId;
     static synchronized void replace(ClipboardBridge.Stored next) {
         ClipboardBridge.Stored old = current; current = next;
         if (old != null && old != next) old.close();
     }
-    static Uri uri(String id, int index) {
+    static Uri uri(String id, int index, String name) {
         return new Uri.Builder().scheme("content").authority(AUTHORITY)
-                .appendPath(id).appendPath(Integer.toString(index)).build();
+                .appendPath(id).appendPath(Integer.toString(index)).appendPath(name).build();
     }
+    static boolean wasOpened(String id) { return id != null && id.equals(openedId); }
     private static synchronized Entry entry(Uri uri) throws FileNotFoundException {
         try {
             List<String> parts = uri.getPathSegments();
-            if (!AUTHORITY.equals(uri.getAuthority()) || parts.size() != 2 || current == null
+            if (!AUTHORITY.equals(uri.getAuthority()) || parts.size() < 2 || parts.size() > 3
+                    || current == null
                     || !parts.get(0).equals(current.description.getString("id"))) throw new Exception();
             int index = Integer.parseInt(parts.get(1));
             if (index < 0 || index >= current.files.size()) throw new Exception();
@@ -43,18 +46,22 @@ public final class ClipboardProvider extends ContentProvider {
     @Override public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
         if (!"r".equals(mode)) throw new FileNotFoundException("Read-only clipboard");
         synchronized (ClipboardProvider.class) {
-            return ParcelFileDescriptor.open(entry(uri).file, ParcelFileDescriptor.MODE_READ_ONLY);
+            Entry e = entry(uri);
+            List<String> parts = uri.getPathSegments();
+            if (!parts.isEmpty()) openedId = parts.get(0);
+            return ParcelFileDescriptor.open(e.file, ParcelFileDescriptor.MODE_READ_ONLY);
         }
     }
     @Override public String getType(Uri uri) { try {return entry(uri).mime;}catch(FileNotFoundException e){return null;} }
     @Override public Cursor query(Uri uri, String[] projection, String selection, String[] args, String sort) {
         try {
             Entry e=entry(uri);
-            if(projection==null) projection=new String[]{OpenableColumns.DISPLAY_NAME,OpenableColumns.SIZE};
+            if(projection==null) projection=new String[]{OpenableColumns.DISPLAY_NAME,OpenableColumns.SIZE,"_data"};
             MatrixCursor cursor=new MatrixCursor(projection);Object[] row=new Object[projection.length];
             for(int i=0;i<projection.length;i++){
                 if(OpenableColumns.DISPLAY_NAME.equals(projection[i]))row[i]=e.name;
                 if(OpenableColumns.SIZE.equals(projection[i]))row[i]=e.file.length();
+                if("_data".equals(projection[i]))row[i]=uri.toString();
             }
             cursor.addRow(row);return cursor;
         }catch(FileNotFoundException e){return null;}

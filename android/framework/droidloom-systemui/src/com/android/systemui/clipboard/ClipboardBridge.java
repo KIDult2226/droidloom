@@ -240,10 +240,10 @@ public final class ClipboardBridge implements AutoCloseable {
                 for(int i=0;i<blobs.length();i++){String mime=blobs.getJSONObject(i).getString("mime");if(!mimes.contains(mime))mimes.add(mime);}
                 ClipDescription description=new ClipDescription("Desktop clipboard",mimes.toArray(new String[0]));
                 PersistableBundle extras=new PersistableBundle();extras.putString(ORIGIN,id);description.setExtras(extras);
-                Uri first=blobs.length()>0?ClipboardProvider.uri(id,0):null;
+                Uri first=blobs.length()>0?ClipboardProvider.uri(id,0,blobs.getJSONObject(0).getString("name")):null;
                 ClipData.Item item=new ClipData.Item(text,html,null,first);
                 ClipData clip=new ClipData(description,item);
-                for(int i=1;i<blobs.length();i++)clip.addItem(new ClipData.Item(ClipboardProvider.uri(id,i)));
+                for(int i=1;i<blobs.length();i++)clip.addItem(new ClipData.Item(ClipboardProvider.uri(id,i,blobs.getJSONObject(i).getString("name"))));
                 ClipboardProvider.replace(data);imported=id;lastObserved=null;clipboard.setPrimaryClip(clip);
                 dragClip=clip;
             }
@@ -252,6 +252,18 @@ public final class ClipboardBridge implements AutoCloseable {
                 float dragX=(float)data.description.optDouble("drag_x", Double.NaN);
                 float dragY=(float)data.description.optDouble("drag_y", Double.NaN);
                 dispatchHostDrag(dragClip,dragTask,dragX,dragY);
+                boolean imageDrop=dragClip.getItemCount()==1&&blobs.length()==1;
+                if(imageDrop)try{imageDrop=blobs.getJSONObject(0).getString("mime").startsWith("image/");}catch(Exception ignored){imageDrop=false;}
+                if(imageDrop){
+                    final String fallbackId=id;
+                    main.postDelayed(()->{
+                        if(socket==null||ClipboardProvider.wasOpened(fallbackId))return;
+                        try{
+                            JSONObject pasteControl=new JSONObject().put("type","paste_after_drop").put("id",fallbackId);
+                            synchronized(monitor){if(controls.size()<32){controls.add(pasteControl);monitor.notifyAll();}}
+                        }catch(Exception ignored){}
+                    },600);
+                }
             }
         }catch(Exception error){data.close();android.util.Log.w("DroidloomClipboard","Import failed: "+error.getClass().getSimpleName());close(client);}
     }
