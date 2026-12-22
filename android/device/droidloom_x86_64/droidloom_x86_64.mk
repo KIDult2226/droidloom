@@ -100,6 +100,8 @@ PRODUCT_COPY_FILES += \
 # Android loads one Vulkan driver, vulkan.<ro.hardware.vulkan>: RADV here; the
 # supervisor names intel (ANV) for a cell on an Intel GPU.
 PRODUCT_VENDOR_PROPERTIES += \
+    ro.surface_flinger.has_wide_color_display=true \
+    ro.surface_flinger.has_HDR_display=true \
     debug.graphics.game_default_frame_rate.disabled=true \
     ro.config.alarm_alert=Alarm_Classic.ogg \
     ro.egl.blobcache.multifile=true \

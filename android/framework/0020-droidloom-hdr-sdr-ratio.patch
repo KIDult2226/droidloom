@@ -1,0 +1,131 @@
+From: Droidloom <droidloom@localhost>
+Subject: [PATCH] display: track HDR/SDR ratio from Droidloom host HDR layers
+
+Baseline: frameworks/base 94b4c163b7dfe5ce3607f7bb8456f9573f7de57d.
+
+Droidloom discovers HDR capabilities from the host panel's EDID through the
+composer, but has no Android DisplayDeviceConfig backlight nits table or
+sdrHdrRatio spline. Display.getHdrSdrRatio() therefore stayed unavailable
+even on an HDR10 panel, and apps that gate HDR effects on the HDR/SDR ratio
+API, such as Coolapk's HDR test, reported the device as unsupported. Track the
+HDR layer information SurfaceFlinger already reports for Droidloom displays:
+advertise 1.0 when no HDR content is present, and update the ratio when HDR
+layers appear, bounded by the panel peak over the 203-nit SDR reference. This
+also drives Display.registerHdrSdrRatioChangedListener() for apps.
+
+--- a/services/core/java/com/android/server/display/LocalDisplayAdapter.java
++++ b/services/core/java/com/android/server/display/LocalDisplayAdapter.java
+@@ -51,6 +51,7 @@
+ import android.view.FrameRateCategoryRate;
+ import android.view.RoundedCorners;
+ import android.view.SurfaceControl;
++import android.view.SurfaceControlHdrLayerInfoListener;
+ 
+ import com.android.graphics.surfaceflinger.flags.Flags;
+ import com.android.internal.R;
+@@ -90,6 +91,12 @@
+ 
+     private static final String PROPERTY_EMULATOR_CIRCULAR = "ro.boot.emulator.circular";
+ 
++    // Droidloom cells expose host panel HDR capabilities through the composer
++    // but have no Android DisplayDeviceConfig nits table or ratio spline.
++    private static final boolean DROIDLOOM = SystemProperties.getBoolean(
++            "ro.vendor.droidloom.surfaceflinger_tasks", false);
++    private static final float DROIDLOOM_SDR_WHITE_NITS = 203.0f;
++
+     private final LongSparseArray<LocalDisplayDevice> mDevices = new LongSparseArray<>();
+ 
+     private final Injector mInjector;
+@@ -210,6 +217,7 @@
+         if (device != null) {
+             // Display was removed.
+             mDevices.remove(physicalDisplayId);
++            device.unregisterDroidloomHdrListener();
+             sendDisplayDeviceEventLocked(device, DISPLAY_DEVICE_EVENT_REMOVED);
+         }
+     }
+@@ -247,6 +255,7 @@
+         private float mBrightnessState = PowerManager.BRIGHTNESS_INVALID_FLOAT;
+         private float mSdrBrightnessState = PowerManager.BRIGHTNESS_INVALID_FLOAT;
+         private float mCurrentHdrSdrRatio = Float.NaN;
++        private SurfaceControlHdrLayerInfoListener mDroidloomHdrListener;
+         private int mDefaultModeId = INVALID_MODE_ID;
+         private int mSystemPreferredModeId = INVALID_MODE_ID;
+         private int mDefaultModeGroup;
+@@ -672,9 +681,76 @@
+                 return false;
+             }
+             mHdrCapabilities = newHdrCapabilities;
++            if (DROIDLOOM && mHdrCapabilities != null
++                    && mHdrCapabilities.getSupportedHdrTypes().length > 0) {
++                if (Float.isNaN(mCurrentHdrSdrRatio)) {
++                    // HDR/SDR ratio tracking is available; without HDR content
++                    // it starts at 1.0, matching AOSP's display contract.
++                    mCurrentHdrSdrRatio = 1.0f;
++                }
++                maybeRegisterDroidloomHdrListenerLocked();
++            }
+             return true;
+         }
+ 
++        private void maybeRegisterDroidloomHdrListenerLocked() {
++            if (!DROIDLOOM || mDroidloomHdrListener != null
++                    || mHdrCapabilities == null
++                    || mHdrCapabilities.getSupportedHdrTypes().length == 0) {
++                return;
++            }
++            mDroidloomHdrListener = new SurfaceControlHdrLayerInfoListener() {
++                @Override
++                public void onHdrInfoChanged(IBinder displayToken, int numberOfHdrLayers,
++                        int maxW, int maxH, int flags, float maxDesiredHdrSdrRatio) {
++                    if (!Objects.equals(displayToken, getDisplayTokenLocked())) {
++                        return;
++                    }
++                    LocalDisplayAdapter.this.getHandler().post(() -> {
++                        synchronized (getSyncRoot()) {
++                            updateDroidloomHdrSdrRatioLocked(numberOfHdrLayers,
++                                    maxDesiredHdrSdrRatio);
++                        }
++                    });
++                }
++            };
++            try {
++                mDroidloomHdrListener.register(getDisplayTokenLocked());
++            } catch (RuntimeException e) {
++                Slog.w(TAG, "Could not register Droidloom HDR layer listener", e);
++                mDroidloomHdrListener = null;
++            }
++        }
++
++        private void updateDroidloomHdrSdrRatioLocked(int numberOfHdrLayers,
++                float maxDesiredHdrSdrRatio) {
++            float ratio = 1.0f;
++            if (numberOfHdrLayers > 0 && mHdrCapabilities != null) {
++                // Droidloom panels expose EDID luminance through the composer
++                // but have no Android nits table or ratio spline. Use the
++                // panel peak over the SDR reference white, capped by what the
++                // visible HDR layer asks for.
++                float peakRatio = Math.max(1.0f,
++                        mHdrCapabilities.getDesiredMaxLuminance() / DROIDLOOM_SDR_WHITE_NITS);
++                float desired = maxDesiredHdrSdrRatio;
++                if (!Float.isFinite(desired) || desired < 1.0f) {
++                    desired = peakRatio;
++                }
++                ratio = Math.min(peakRatio, desired);
++            }
++            if (!BrightnessSynchronizer.floatEquals(mCurrentHdrSdrRatio, ratio)) {
++                mCurrentHdrSdrRatio = ratio;
++                updateDeviceInfoLocked();
++            }
++        }
++
++        private void unregisterDroidloomHdrListener() {
++            if (mDroidloomHdrListener != null) {
++                mDroidloomHdrListener.unregisterAll();
++                mDroidloomHdrListener = null;
++            }
++        }
++
+         private boolean updateFrameRateCategoryRatesLocked(
+                 FrameRateCategoryRate newFrameRateCategoryRate) {
+             if (Objects.equals(mFrameRateCategoryRate, newFrameRateCategoryRate)) {
