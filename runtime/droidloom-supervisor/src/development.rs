@@ -2436,7 +2436,29 @@ fn bind_product_properties(
     let properties = crate::tracing::container_properties(&original);
     let properties = crate::identity::product_properties(&properties, identity);
     let properties = crate::app_properties::product_properties(&properties, identity);
-    let properties = spec.graphics_backend.product_properties(&properties);
+    let mut properties = spec.graphics_backend.product_properties(&properties);
+    // Android 17 discovers OEM Vulkan layers in /product/lib64/vulkan.
+    // The product image is EROFS. Merge just the package-owned library
+    // directory in this mount namespace, keeping every stock library.
+    const COMPAT: &str = "/usr/local/lib/tb522fu-droidloom/lib64";
+    const LAYER: &str = "libVkLayer_tb522fu_impeller.so";
+    if identity.model == "TB522FU"
+        && identity.device == "TB522FU"
+        && identity.product == "TB522FU_PRC"
+        && spec.graphics_backend == crate::GraphicsBackend::Drm
+        && Path::new(COMPAT).join("vulkan").join(LAYER).is_file()
+        && !properties.lines().any(|s| s.trim_start().starts_with("ro.vulkan.layers.oem="))
+    {
+        let target = root.join("product/lib64");
+        let lower = File::open(&target)
+            .map_err(|source| io_error("open Android product library directory", source))?;
+        mount_filesystem(
+            "overlay",
+            &target,
+            &format!("ro,nosuid,nodev,lowerdir={COMPAT}:/proc/self/fd/{}", lower.as_raw_fd()),
+        )?;
+        properties.push_str(&format!("\nro.vulkan.layers.oem={LAYER}\n"));
+    }
     let source = spec.runtime_dir.join("android-product.prop");
     fs::write(&source, properties)
         .map_err(|source| io_error("write Android product properties", source))?;

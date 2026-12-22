@@ -35,18 +35,25 @@ const PRODUCT_PARTITIONS: [&str; 9] = [
     "odm_dlkm",
 ];
 const MODEL_PROPERTIES: [&str; 2] = ["ro.product.model", "ro.product.product.model"];
-const MAKER_PROPERTIES: [&str; 4] = [
+const MANUFACTURER_PROPERTIES: [&str; 2] = [
     "ro.product.manufacturer",
     "ro.product.product.manufacturer",
-    "ro.product.brand",
-    "ro.product.product.brand",
 ];
+const BRAND_PROPERTIES: [&str; 2] = ["ro.product.brand", "ro.product.product.brand"];
 const DEVICE_PROPERTIES: [&str; 3] = [
     "ro.product.device",
     "ro.product.product.device",
     "ro.build.product",
 ];
 const NAME_PROPERTIES: [&str; 2] = ["ro.product.name", "ro.product.product.name"];
+/// Y900 / TB522FU official Lenovo/ZUXOS identity, verified from stock A17 getprop
+/// (`TB522FU_CN_OPEN_USER_Q32800.1_A17_ZUXOS_2.5.10.076_ST_261103`).
+const Y900_MANUFACTURER: &str = "LENOVO";
+const Y900_MODEL: &str = "TB522FU";
+const Y900_DEVICE: &str = "TB522FU";
+const Y900_PRODUCT: &str = "TB522FU_PRC";
+const Y900_DISPLAY_ZH: &str = "联想平板 拯救者 Y900 13";
+const Y900_DISPLAY_EN: &str = "LenovoTab LEGION Y900 13";
 pub(crate) const DEVICE_NAME_PROPERTY: &str = "ro.droidloom.device_name";
 const CHASSIS_PROPERTY: &str = "ro.droidloom.chassis";
 
@@ -67,10 +74,29 @@ impl Identity {
     }
 }
 
+fn is_y900_hardware(identity: &Identity) -> bool {
+    identity.chassis.as_deref() == Some("tablet")
+        && identity.model == Y900_MODEL
+        && identity.device == "y900"
+}
+
 fn is_y900_tablet(identity: &Identity) -> bool {
     identity.chassis.as_deref() == Some("tablet")
-        && identity.model == "TB522FU"
-        && identity.device == "y900"
+        && identity.model == Y900_MODEL
+        && identity.device == Y900_DEVICE
+        && identity.product == Y900_PRODUCT
+}
+
+/// The host-wake alarm policy reads `ro.droidloom.chassis`: a tablet may wake
+/// the host for any Android alarm, a computer only for alarm clocks. The Y900
+/// keeps tablet product characteristics but has a suspend-capable host, so it
+/// uses the computer alarm policy.
+fn alarm_chassis(identity: &Identity) -> Option<&str> {
+    if is_y900_tablet(identity) {
+        Some("computer")
+    } else {
+        identity.chassis.as_deref()
+    }
 }
 
 pub(crate) fn host() -> Identity {
@@ -102,10 +128,11 @@ pub(crate) fn host() -> Identity {
         .or_else(|| read(DEVICE_TREE_CHASSIS).and_then(|chassis| value(&chassis)))
         .or_else(|| read(DMI_CHASSIS).and_then(|number| dmi_chassis(&number)));
     let mut identity = Identity { model, maker, device, product, name, chassis };
-    if is_y900_tablet(&identity) {
-        // Use the real device codename for the Y900 instead of the generic
-        // Droidloom product prefix; app-property release fixes also read this.
-        identity.product = "y900".to_owned();
+    if is_y900_hardware(&identity) {
+        // Use the official Android product identity from the stock ZUXOS
+        // firmware instead of the kernel codename (`y900`).
+        identity.device = Y900_DEVICE.to_owned();
+        identity.product = Y900_PRODUCT.to_owned();
     }
     identity
 }
@@ -162,7 +189,12 @@ pub(crate) fn partition_property<'a>(key: &str, identity: &'a Identity) -> Optio
         return None;
     };
     match field {
-        "brand" | "manufacturer" => Some(identity.brand()),
+        "brand" => Some(identity.brand()),
+        "manufacturer" => Some(if is_y900_tablet(identity) {
+            Y900_MANUFACTURER
+        } else {
+            identity.brand()
+        }),
         "model" => Some(identity.model.as_str()),
         "device" => Some(identity.device.as_str()),
         "name" => Some(identity.product.as_str()),
@@ -186,24 +218,48 @@ pub(crate) fn product_properties(original: &str, identity: &Identity) -> String 
         ("debug.mesa.vk.enable.submit.thread", "false"),
         ("persist.wm.extensions.activity_embedding_guard_with_android_15", "false"),
         ("persist.settings.large_screen_opt.enabled", "true"),
+    ];
+    // Official stock ZUXOS display/market properties, kept separate from the
+    // non-stock compatibility hints below.
+    let official_y900 = [
+        ("ro.product.display", Y900_DISPLAY_ZH),
+        ("ro.product.en.display", Y900_DISPLAY_EN),
+        ("ro.config.lgsi.market_name", Y900_DISPLAY_ZH),
+        ("ro.config.lgsi.en.market_name", Y900_DISPLAY_EN),
+        ("ro.config.lgsi.short_market_name", Y900_DISPLAY_ZH),
+        // Official stock ZUXOS pad markers. In particular QQ/TIM on Lenovo
+        // checks ro.config.zui.devicetype (PAD/PAD_WITH_SIM) for pad mode.
+        ("ro.config.zui.devicetype", "PAD"),
+        ("ro.odm.lenovo.device", "tablet"),
+        ("ro.config.lgsi.device.type", "pad"),
+    ];
+    // Extra tablet markers sometimes read by Chinese apps/modules; not official
+    // Lenovo firmware properties.
+    let compatibility_y900 = [
         ("persist.sys.app.layout", "tablet"),
+        // I-Am-Pad-Ultra's QQ/TIM COW override (note the stock spelling).
+        ("persist.sys.muiltdisplay_type", "0"),
         ("ro.product.characteristics", "tablet"),
-        ("ro.product.marketname", "Lenovo Legion Y900 13"),
-        ("ro.product.product.marketname", "Lenovo Legion Y900 13"),
+        ("ro.product.marketname", Y900_DISPLAY_EN),
+        ("ro.product.product.marketname", Y900_DISPLAY_EN),
     ];
     let overrides = if y900 { &panel_defaults[..] } else { &[] };
-    let mut output = String::with_capacity(original.len() + 256);
+    let mut output = String::with_capacity(original.len() + 512);
     for line in original.lines() {
         if line.split_once('=').is_some_and(|(key, _)| {
             let key = key.trim();
             MODEL_PROPERTIES.contains(&key)
-                || MAKER_PROPERTIES.contains(&key)
+                || MANUFACTURER_PROPERTIES.contains(&key)
+                || BRAND_PROPERTIES.contains(&key)
                 || DEVICE_PROPERTIES.contains(&key)
                 || NAME_PROPERTIES.contains(&key)
                 || key == DEVICE_NAME_PROPERTY
                 || key == CHASSIS_PROPERTY
                 || (tablet && key == "ro.build.characteristics")
                 || overrides.iter().any(|(name, _)| *name == key)
+                || (y900
+                    && (official_y900.iter().any(|(name, _)| *name == key)
+                        || compatibility_y900.iter().any(|(name, _)| *name == key)))
         }) {
             continue;
         }
@@ -214,20 +270,24 @@ pub(crate) fn product_properties(original: &str, identity: &Identity) -> String 
         output.push_str(&format!("{key}={}\n", identity.model));
     }
     let brand = identity.brand();
-    for key in MAKER_PROPERTIES {
+    let manufacturer = if y900 { Y900_MANUFACTURER } else { brand };
+    for key in MANUFACTURER_PROPERTIES {
+        output.push_str(&format!("{key}={manufacturer}\n"));
+    }
+    for key in BRAND_PROPERTIES {
         output.push_str(&format!("{key}={brand}\n"));
     }
     for key in DEVICE_PROPERTIES {
         output.push_str(&format!("{key}={}\n", identity.device));
     }
-    let product_name = if y900 { "y900" } else { identity.product.as_str() };
+    let product_name = identity.product.as_str();
     for key in NAME_PROPERTIES {
         output.push_str(&format!("{key}={product_name}\n"));
     }
     if let Some(name) = &identity.name {
         output.push_str(&format!("{DEVICE_NAME_PROPERTY}={name}\n"));
     }
-    if let Some(chassis) = &identity.chassis {
+    if let Some(chassis) = alarm_chassis(identity) {
         output.push_str(&format!("{CHASSIS_PROPERTY}={chassis}\n"));
     }
     // Apps use the Android property, not the private alarm-policy property.
@@ -236,6 +296,14 @@ pub(crate) fn product_properties(original: &str, identity: &Identity) -> String 
     }
     for (key, value) in overrides {
         output.push_str(&format!("{key}={value}\n"));
+    }
+    if y900 {
+        for (key, value) in official_y900 {
+            output.push_str(&format!("{key}={value}\n"));
+        }
+        for (key, value) in compatibility_y900 {
+            output.push_str(&format!("{key}={value}\n"));
+        }
     }
     output
 }
@@ -355,31 +423,58 @@ mod tests {
         let mut host = Identity {
             model: machine_info(info, "HARDWARE_MODEL").unwrap(),
             maker: Some("Lenovo".into()),
-            device: "y900".into(),
-            product: "droidloom_y900".into(),
+            device: "TB522FU".into(),
+            product: "TB522FU_PRC".into(),
             name: None,
             chassis: machine_info(info, "CHASSIS"),
         };
         let image = "ro.build.characteristics=default\nro.sf.lcd_density=213\ndebug.mesa.vk.enable.submit.thread=true\n";
         let tablet = product_properties(image, &host);
         assert!(tablet.contains("ro.product.model=TB522FU\n"));
-        assert!(tablet.contains("ro.droidloom.chassis=tablet\n"));
+        assert!(tablet.contains("ro.product.product.model=TB522FU\n"));
+        assert!(tablet.contains("ro.product.manufacturer=LENOVO\n"));
+        assert!(tablet.contains("ro.product.product.manufacturer=LENOVO\n"));
+        assert!(tablet.contains("ro.product.brand=Lenovo\n"));
+        assert!(tablet.contains("ro.product.product.brand=Lenovo\n"));
+        assert!(tablet.contains("ro.product.device=TB522FU\n"));
+        assert!(tablet.contains("ro.product.product.device=TB522FU\n"));
+        assert!(tablet.contains("ro.build.product=TB522FU\n"));
+        assert!(tablet.contains("ro.product.name=TB522FU_PRC\n"));
+        assert!(tablet.contains("ro.product.product.name=TB522FU_PRC\n"));
+        assert!(tablet.contains("ro.droidloom.chassis=computer\n"));
         assert!(tablet.contains("ro.build.characteristics=tablet\n"));
+        assert!(!tablet.contains("ro.droidloom.chassis=tablet\n"));
         assert!(!tablet.contains("characteristics=default"));
         assert!(tablet.contains("ro.sf.lcd_density=400\n"));
         assert!(tablet.contains("vendor.display.lcd_density=400\n"));
         assert!(tablet.contains("debug.mesa.vk.enable.submit.thread=false\n"));
         assert!(tablet.contains("persist.wm.extensions.activity_embedding_guard_with_android_15=false\n"));
         assert!(tablet.contains("persist.settings.large_screen_opt.enabled=true\n"));
+        assert!(tablet.contains("ro.product.display=联想平板 拯救者 Y900 13\n"));
+        assert!(tablet.contains("ro.product.en.display=LenovoTab LEGION Y900 13\n"));
+        assert!(tablet.contains("ro.config.lgsi.market_name=联想平板 拯救者 Y900 13\n"));
+        assert!(tablet.contains("ro.config.lgsi.en.market_name=LenovoTab LEGION Y900 13\n"));
+        assert!(tablet.contains("ro.config.lgsi.short_market_name=联想平板 拯救者 Y900 13\n"));
+        assert!(tablet.contains("ro.config.zui.devicetype=PAD\n"));
+        assert!(tablet.contains("ro.odm.lenovo.device=tablet\n"));
+        assert!(tablet.contains("ro.config.lgsi.device.type=pad\n"));
         assert!(tablet.contains("persist.sys.app.layout=tablet\n"));
+        assert!(tablet.contains("persist.sys.muiltdisplay_type=0\n"));
         assert!(tablet.contains("ro.product.characteristics=tablet\n"));
-        assert!(tablet.contains("ro.product.marketname=Lenovo Legion Y900 13\n"));
-        assert!(tablet.contains("ro.product.product.marketname=Lenovo Legion Y900 13\n"));
-        assert!(tablet.contains("ro.product.name=y900\n"));
-        assert!(tablet.contains("ro.product.product.name=y900\n"));
+        assert!(tablet.contains("ro.product.marketname=LenovoTab LEGION Y900 13\n"));
+        assert!(tablet.contains("ro.product.product.marketname=LenovoTab LEGION Y900 13\n"));
+        assert!(!tablet.contains("ro.product.name=y900"));
+        assert!(!tablet.contains("Lenovo Legion Y900"));
         assert!(!tablet.contains("ro.product.name=droidloom_y900"));
         assert!(!tablet.contains("ro.sf.lcd_density=213"));
         assert!(!tablet.contains("submit.thread=true"));
+        assert_eq!(
+            partition_property("ro.product.manufacturer", &host),
+            Some("LENOVO")
+        );
+        assert_eq!(partition_property("ro.product.brand", &host), Some("Lenovo"));
+        assert_eq!(partition_property("ro.product.device", &host), Some("TB522FU"));
+        assert_eq!(partition_property("ro.product.name", &host), Some("TB522FU_PRC"));
         assert_eq!(product_properties(&tablet, &host), tablet);
         host.device = "another-tablet".into();
         let other = product_properties(image, &host);
@@ -391,7 +486,10 @@ mod tests {
         assert!(!other.contains("persist.sys.app.layout"));
         assert!(!other.contains("ro.product.characteristics"));
         assert!(!other.contains("ro.product.marketname"));
-        assert!(other.contains("ro.product.name=droidloom_y900\n"));
+        assert!(!other.contains("ro.product.display"));
+        assert!(other.contains("ro.droidloom.chassis=tablet\n"));
+        assert!(other.contains("ro.product.name=TB522FU_PRC\n"));
+        assert!(other.contains("ro.product.manufacturer=Lenovo\n"));
         host.chassis = None;
         assert!(product_properties(image, &host).starts_with(image));
     }
