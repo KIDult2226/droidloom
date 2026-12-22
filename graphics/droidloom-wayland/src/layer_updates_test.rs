@@ -78,7 +78,7 @@ impl Wire {
             surface,
             role,
             viewport,
-            alpha,
+            alpha: Some(alpha),
             placement: None,
             sync: None,
             content: None,

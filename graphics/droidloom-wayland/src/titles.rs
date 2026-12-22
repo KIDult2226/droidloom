@@ -9,8 +9,11 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+const MAX_ICON_BYTES: u64 = 1024 * 1024;
+
 pub struct Titles {
     applications: Option<PathBuf>,
+    icons: Option<PathBuf>,
 }
 
 impl Titles {
@@ -24,7 +27,8 @@ impl Titles {
                     .map(|home| home.join(".local/share"))
             });
         Self {
-            applications: root.map(|root| root.join("applications")),
+            applications: root.as_ref().map(|root| root.join("applications")),
+            icons: root.map(|root| root.join("icons/hicolor/128x128/apps")),
         }
     }
 
@@ -45,6 +49,23 @@ impl Titles {
             None => (package.to_owned(), None),
         }
     }
+
+    /// Decode the catalog's 128x128 PNG for `package` into straight-alpha RGBA.
+    pub fn icon_rgba(&self, package: &str) -> Option<(u32, u32, Vec<u8>)> {
+        let (_, icon_name) = self.launcher(package);
+        let icon_name = icon_name?;
+        let path = self.icons.as_ref()?.join(format!("{icon_name}.png"));
+        decode_icon(&path)
+    }
+}
+
+fn decode_icon(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
+    let metadata = fs::metadata(path).ok()?;
+    if metadata.len() == 0 || metadata.len() > MAX_ICON_BYTES {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    crate::icon_png::decode(&bytes)
 }
 
 /// The name and icon of the first managed entry for `package`, by file name.

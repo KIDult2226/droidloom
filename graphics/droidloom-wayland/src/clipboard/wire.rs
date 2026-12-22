@@ -7,7 +7,7 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
-pub const ABI: u32 = 1;
+pub const ABI: u32 = 2;
 pub const MAX_TEXT: usize = 1024 * 1024;
 pub const MAX_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_FILES: usize = 64;
@@ -30,6 +30,10 @@ pub struct Description {
     pub html: Option<String>,
     #[serde(default)]
     pub blobs: Vec<Blob>,
+    /// Android task that accepted this drop, when the host should deliver a
+    /// native Android DragEvent instead of a clipboard paste after import.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drag_task: Option<u64>,
 }
 impl Description {
     pub fn validate(&self) -> io::Result<()> {
@@ -245,6 +249,7 @@ mod tests {
                     name: "test.png".into(),
                     size: data.len() as u64,
                 }],
+                ..Default::default()
             },
             files: vec![Arc::new(f)],
         };
