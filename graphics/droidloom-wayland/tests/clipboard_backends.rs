@@ -32,8 +32,20 @@ use wayland_server::{
         wl_data_source as cs, wl_seat,
     },
 };
+struct TaskWindow {
+    android_task: Option<u64>,
+}
 struct App {
     clipboard: clipboard::Clipboard,
+    tasks: std::collections::BTreeMap<droidloom_denial_protocol::TaskObjectId, TaskWindow>,
+}
+impl App {
+    fn task_for_surface(
+        &self,
+        _: &wayland_client::protocol::wl_surface::WlSurface,
+    ) -> Option<droidloom_denial_protocol::TaskObjectId> {
+        None
+    }
 }
 impl
     ClientDispatch<
@@ -313,6 +325,7 @@ fn run(kind: &str) {
     let mut app = App {
         clipboard: clipboard::Clipboard::new(dir.path().join("clipboard.sock"), &globals, &qh)
             .unwrap(),
+        tasks: std::collections::BTreeMap::new(),
     };
     let seat: client_seat::WlSeat = globals.bind(&qh, 1..=7, ()).unwrap();
     app.clipboard.seat(&seat, &qh);

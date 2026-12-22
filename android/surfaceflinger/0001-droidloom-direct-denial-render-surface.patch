@@ -281,7 +281,7 @@ new file mode 100644
 index 0000000..668d264
 --- /dev/null
 +++ b/services/surfaceflinger/DroidloomNativeWindow.cpp
-@@ -0,0 +1,679 @@
+@@ -0,0 +1,687 @@
 +/*
 + * Copyright 2026 The Droidloom Authors
 + *
@@ -335,6 +335,7 @@ index 0000000..668d264
 +}
 +constexpr uint32_t kDrmFormatArgb8888 = makeFourcc('A', 'R', '2', '4');
 +constexpr uint32_t kDrmFormatXrgb8888 = makeFourcc('X', 'R', '2', '4');
++constexpr uint32_t kDrmFormatAbgr2101010 = makeFourcc('A', 'B', '3', '0');
 +
 +// The native-handle ABI consumed by the minigbm mapper. Keep this private to
 +// the Droidloom window so SurfaceFlinger does not gain a build dependency on
@@ -529,6 +530,13 @@ index 0000000..668d264
 +            // uses for EGLImage import, so advertise the equivalent
 +            // renderable RGBA8 storage class to Skia here.
 +            return PIXEL_FORMAT_RGBA_8888;
++        case kDrmFormatAbgr2101010:
++            // The presenter prefers this linear 10-bit composition target.
++            // ABGR2101010 shares Android RGBA_1010102's R/G/B/A bit layout
++            // (10:10:10:2, little endian); the minigbm handle still carries
++            // AB30 for Mesa's EGLImage import. Skia GL selects its 1010102
++            // EGL config for this renderable format.
++            return PIXEL_FORMAT_RGBA_1010102;
 +        default:
 +            return PIXEL_FORMAT_UNKNOWN;
 +    }

@@ -5227,7 +5227,8 @@ mod tests {
             })
         };
         assert_eq!(pick(&[DrmFourcc::Abgr2101010, DrmFourcc::Argb8888]), Some(DrmFourcc::Abgr2101010));
-        assert_eq!(pick(&[DrmFourcc::Xrgb2101010, DrmFourcc::Xrgb8888]), Some(DrmFourcc::Xrgb2101010));
+        // XRGB2101010 has no renderable SurfaceFlinger format; fall back to 8-bit.
+        assert_eq!(pick(&[DrmFourcc::Xrgb2101010, DrmFourcc::Xrgb8888]), Some(DrmFourcc::Xrgb8888));
         assert_eq!(pick(&[DrmFourcc::Argb8888]), Some(DrmFourcc::Argb8888));
         assert_eq!(pick(&[]), None);
         // A 10-bit format offered only with a tiled modifier is not taken.
@@ -5456,9 +5457,14 @@ mod tests {
 /// pair stays last so a compositor that offers only that keeps working. Linear
 /// only: compressed or tiled layouts can differ between host and Android Mesa,
 /// and a linear DMA-BUF imports across that boundary.
-const WINDOW_FORMATS: [DrmFourcc; 4] = [
+///
+/// Only AB30 is offered for 10-bit composition: Android SurfaceFlinger imports
+/// it as RGBA_1010102 and Skia GL has a matching EGL config. XRGB2101010 has a
+/// different channel order and no renderable Android equivalent, so a
+/// compositor offering only XR30 falls back to 8-bit instead of producing
+/// failed composition target imports.
+const WINDOW_FORMATS: [DrmFourcc; 3] = [
     DrmFourcc::Abgr2101010,
-    DrmFourcc::Xrgb2101010,
     DrmFourcc::Argb8888,
     DrmFourcc::Xrgb8888,
 ];
