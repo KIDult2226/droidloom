@@ -809,8 +809,10 @@ name = "droidloom-sdcardfs"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "droidloom-task-control",
  "fuser",
  "libc",
+ "serde_json",
  "tempfile",
 ]
 

@@ -20,7 +20,7 @@ pub const PACKAGE: u16 = 5;
 pub const PACKAGE_ACTION: u16 = 6;
 /// Read the built-in display's density and the one it started with.
 pub const DISPLAY: u16 = 7;
-/// Ask MediaProvider to rescan shared-storage paths the host changed.
+/// Ask `MediaProvider` to rescan shared-storage paths the host changed.
 pub const MEDIA_SCAN: u16 = 8;
 /// Tell the framework whether the host session is locked.
 pub const HOST_LOCK: u16 = 9;
@@ -34,19 +34,29 @@ pub const CREDENTIAL_CHOSEN: u16 = 12;
 pub const ERROR: u16 = 0x8000;
 
 /// Write one length-bounded, versioned frame.
+///
+/// # Errors
+/// Returns an I/O error when the frame exceeds `limit` or cannot be written.
 pub fn write(writer: &mut impl Write, opcode: u16, bytes: &[u8], limit: usize) -> io::Result<()> {
-    if bytes.len() > limit || bytes.len() > u32::MAX as usize {
+    if bytes.len() > limit {
         return Err(io::ErrorKind::InvalidInput.into());
     }
+    let length = u32::try_from(bytes.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
     let mut header = [0; 12];
     header[..4].copy_from_slice(b"DLFC");
     header[4..6].copy_from_slice(&1_u16.to_be_bytes());
     header[6..8].copy_from_slice(&opcode.to_be_bytes());
-    header[8..].copy_from_slice(&(bytes.len() as u32).to_be_bytes());
+    header[8..].copy_from_slice(&length.to_be_bytes());
     writer.write_all(&header)?;
     writer.write_all(bytes)
 }
 /// Read one frame, rejecting unknown versions and oversized lengths before allocating.
+///
+/// # Errors
+/// Returns an I/O error when the frame is malformed, exceeds `limit`, or cannot be read.
+///
+/// # Panics
+/// Panics only if the fixed-width slice conversion after bounds checks fails.
 pub fn read(reader: &mut impl Read, limit: usize) -> io::Result<(u16, Vec<u8>)> {
     let mut header = [0; 12];
     reader.read_exact(&mut header)?;

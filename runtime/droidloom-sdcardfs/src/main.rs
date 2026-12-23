@@ -13,20 +13,22 @@
 //! Droidloom (`Download`, `Pictures`, ...) stay host-owned and are exposed as
 //! symlinks to the host directory, matching Android's overlaid view.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
+use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
+use droidloom_task_control::framework as framework_wire;
 use fuser::{
     AccessFlags, Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
     INodeNo, LockOwner, Mode, MountOption, OpenFlags, RenameFlags, ReplyAttr, ReplyCreate,
@@ -35,6 +37,234 @@ use fuser::{
 };
 
 const TTL: Duration = Duration::from_secs(1);
+const ANDROID_ROOT: &str = "/storage/emulated/0";
+const MAX_SCAN_BATCH: usize = 256;
+const MAX_SCAN_PENDING: usize = 4096;
+const SCAN_QUIET: Duration = Duration::from_millis(250);
+const SCAN_MAX_DELAY: Duration = Duration::from_secs(2);
+const SCAN_RETRY: Duration = Duration::from_secs(1);
+
+struct ScanPending {
+    paths: BTreeSet<String>,
+    first: Option<Instant>,
+    last: Instant,
+}
+
+/// Coalesces host-originated changes and asks Android's framework to scan each
+/// path through `MediaProvider`. The FUSE layer bypasses MediaProvider's own
+/// watcher, so without this gallery/media indexes never learn about new files.
+struct ScanQueue {
+    pending: Mutex<ScanPending>,
+    wake: Condvar,
+}
+
+impl ScanQueue {
+    fn start(host_uid: u32) -> Arc<Self> {
+        let queue = Arc::new(Self {
+            pending: Mutex::new(ScanPending {
+                paths: BTreeSet::new(),
+                first: None,
+                last: Instant::now(),
+            }),
+            wake: Condvar::new(),
+        });
+        let worker = Arc::clone(&queue);
+        let _ = thread::Builder::new()
+            .name("sdcard-scan".into())
+            .spawn(move || worker.run(host_uid));
+        queue
+    }
+
+    fn queue(&self, rel: &Path) {
+        let Some(path) = android_scan_path(rel) else {
+            return;
+        };
+        let now = Instant::now();
+        let mut pending = self.pending.lock().expect("scan queue poisoned");
+        if pending.paths.len() >= MAX_SCAN_PENDING {
+            return;
+        }
+        pending.paths.insert(path);
+        pending.first.get_or_insert(now);
+        pending.last = now;
+        self.wake.notify_one();
+    }
+
+    fn run(self: Arc<Self>, host_uid: u32) {
+        let mut init_pid = None;
+        let mut last_log: Option<Instant> = None;
+        loop {
+            let batch = {
+                let mut pending = self.pending.lock().expect("scan queue poisoned");
+                loop {
+                    if pending.paths.is_empty() {
+                        pending = self.wake.wait(pending).expect("scan queue poisoned");
+                        continue;
+                    }
+                    let now = Instant::now();
+                    let first = pending.first.unwrap_or(now);
+                    let due = (pending.last + SCAN_QUIET).min(first + SCAN_MAX_DELAY);
+                    if now >= due {
+                        break;
+                    }
+                    let (next, _) = self
+                        .wake
+                        .wait_timeout(pending, due.saturating_duration_since(now))
+                        .expect("scan queue poisoned");
+                    pending = next;
+                }
+                let mut batch = Vec::with_capacity(MAX_SCAN_BATCH);
+                while batch.len() < MAX_SCAN_BATCH {
+                    let Some(path) = pending.paths.pop_first() else {
+                        break;
+                    };
+                    batch.push(path);
+                }
+                if pending.paths.is_empty() {
+                    pending.first = None;
+                } else {
+                    let now = Instant::now();
+                    pending.first = Some(now);
+                    pending.last = now;
+                }
+                batch
+            };
+            loop {
+                match send_scan_batch(&mut init_pid, host_uid, &batch) {
+                    Ok(()) => break,
+                    Err(error) => {
+                        init_pid = None;
+                        if last_log.is_none_or(|at| at.elapsed() >= Duration::from_secs(30)) {
+                            eprintln!("droidloom-sdcardfs: media scan deferred: {error}");
+                            last_log = Some(Instant::now());
+                        }
+                        thread::sleep(SCAN_RETRY);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn android_scan_path(rel: &Path) -> Option<String> {
+    let text = rel.to_str()?;
+    if text.is_empty()
+        || text.starts_with('/')
+        || text.contains('\0')
+        || text
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return None;
+    }
+    let mut components = rel.components();
+    if matches!(components.next(), Some(Component::Normal(part)) if part == "Android")
+        && matches!(
+            components.next(),
+            Some(Component::Normal(part)) if part == "data" || part == "obb"
+        )
+    {
+        return None;
+    }
+    let path = format!("{ANDROID_ROOT}/{text}");
+    (path.len() <= 4096).then_some(path)
+}
+
+fn find_android_init(host_uid: u32) -> Option<u32> {
+    let namespace = format!("droidloom-u{host_uid}");
+    let output = std::process::Command::new("ip")
+        .args(["netns", "pids", &namespace])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    for token in String::from_utf8_lossy(&output.stdout).split_whitespace() {
+        let Ok(pid) = token.parse::<u32>() else {
+            continue;
+        };
+        let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) else {
+            continue;
+        };
+        let is_init = status
+            .lines()
+            .find_map(|line| line.strip_prefix("NSpid:"))
+            .and_then(|ids| ids.split_whitespace().last())
+            == Some("1");
+        if is_init {
+            return Some(pid);
+        }
+    }
+    None
+}
+
+fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+    let mut credential: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut credential).cast(),
+            &mut length,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(credential.uid)
+}
+
+fn send_scan_batch(init_pid: &mut Option<u32>, host_uid: u32, paths: &[String]) -> io::Result<()> {
+    let init = match *init_pid {
+        Some(pid) if Path::new(&format!("/proc/{pid}")).exists() => pid,
+        _ => {
+            let pid = find_android_init(host_uid)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Android init not found"))?;
+            *init_pid = Some(pid);
+            pid
+        }
+    };
+    let socket = format!("/proc/{init}/root/dev/socket/droidloom-framework/control");
+    let metadata = fs::symlink_metadata(&socket)?;
+    if !metadata.file_type().is_socket() || metadata.uid() != 1000 || metadata.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "framework endpoint has unsafe ownership or mode",
+        ));
+    }
+    let mut stream = UnixStream::connect(&socket)?;
+    if peer_uid(&stream)? != 1000 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "framework peer is not system UID",
+        ));
+    }
+    let timeout = Some(Duration::from_secs(5));
+    stream.set_read_timeout(timeout)?;
+    stream.set_write_timeout(timeout)?;
+    let request = serde_json::json!({"user": 0, "paths": paths});
+    let body = serde_json::to_vec(&request).map_err(io::Error::other)?;
+    framework_wire::write(
+        &mut stream,
+        framework_wire::MEDIA_SCAN,
+        &body,
+        framework_wire::MAX_REQUEST,
+    )?;
+    let (reply, bytes) = framework_wire::read(&mut stream, framework_wire::MAX_RESPONSE)?;
+    if reply == framework_wire::MEDIA_SCAN {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Android framework rejected the scan: {}",
+                String::from_utf8_lossy(&bytes)
+            ),
+        ))
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(about = "Expose an Android cell's shared storage to the host user")]
@@ -441,6 +671,12 @@ impl State {
     }
 }
 
+struct OpenFile {
+    file: File,
+    rel: PathBuf,
+    dirty: AtomicBool,
+}
+
 struct SdcardFs {
     root: File,
     host_uid: u32,
@@ -449,7 +685,8 @@ struct SdcardFs {
     shares: Vec<Share>,
     share_by_name: HashMap<OsString, usize>,
     state: Mutex<State>,
-    handles: Mutex<HashMap<u64, Arc<File>>>,
+    handles: Mutex<HashMap<u64, Arc<OpenFile>>>,
+    scans: Arc<ScanQueue>,
     next_handle: Mutex<u64>,
 }
 
@@ -564,18 +801,22 @@ impl SdcardFs {
         Ok(())
     }
 
-    fn alloc_handle(&self, file: File) -> FileHandle {
+    fn alloc_handle(&self, file: File, rel: PathBuf, dirty: bool) -> FileHandle {
         let mut next = self.next_handle.lock().expect("handles poisoned");
         *next = next.wrapping_add(1);
         let id = *next;
-        self.handles
-            .lock()
-            .expect("handles poisoned")
-            .insert(id, Arc::new(file));
+        self.handles.lock().expect("handles poisoned").insert(
+            id,
+            Arc::new(OpenFile {
+                file,
+                rel,
+                dirty: AtomicBool::new(dirty),
+            }),
+        );
         FileHandle(id)
     }
 
-    fn handle(&self, fh: FileHandle) -> io::Result<Arc<File>> {
+    fn handle(&self, fh: FileHandle) -> io::Result<Arc<OpenFile>> {
         self.handles
             .lock()
             .expect("handles poisoned")
@@ -710,7 +951,7 @@ impl Filesystem for SdcardFs {
     fn getattr(&self, _req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
         if let Some(fh) = fh {
             if let Ok(handle) = self.handle(fh) {
-                match fstat_fd(handle.as_raw_fd()) {
+                match fstat_fd(handle.file.as_raw_fd()) {
                     Ok(stat) => {
                         reply.attr(
                             &TTL,
@@ -764,7 +1005,7 @@ impl Filesystem for SdcardFs {
         if let NodeKind::Backing(rel) = &kind {
             if let Some(size) = changes.size {
                 let truncate = if let Some(fh) = fh {
-                    self.handle(fh).and_then(|file| file.set_len(size))
+                    self.handle(fh).and_then(|open| open.file.set_len(size))
                 } else {
                     open_file_rel(&self.root, rel, libc::O_WRONLY)
                         .and_then(|file| file.set_len(size))
@@ -773,6 +1014,7 @@ impl Filesystem for SdcardFs {
                     reply.error(Errno::from(error));
                     return;
                 }
+                self.scans.queue(rel);
             }
             if changes.atime.is_some() || changes.mtime.is_some() {
                 let (parent_rel, name) = match parent_and_name(rel) {
@@ -862,14 +1104,17 @@ impl Filesystem for SdcardFs {
             }
         };
         match self.create_file(&parent_rel, &parent_dir, name, libc::O_RDWR) {
-            Ok((file, rel)) => match fstat_fd(file.as_raw_fd()) {
-                Ok(stat) => {
-                    let ino = self.ensure_node(&rel, &stat);
-                    let attr = attr_from_stat(ino, &stat, self.host_uid, self.host_gid);
-                    reply.entry(&TTL, &attr, Generation(0));
+            Ok((file, rel)) => {
+                self.scans.queue(&rel);
+                match fstat_fd(file.as_raw_fd()) {
+                    Ok(stat) => {
+                        let ino = self.ensure_node(&rel, &stat);
+                        let attr = attr_from_stat(ino, &stat, self.host_uid, self.host_gid);
+                        reply.entry(&TTL, &attr, Generation(0));
+                    }
+                    Err(error) => reply.error(Errno::from(error)),
                 }
-                Err(error) => reply.error(Errno::from(error)),
-            },
+            }
             Err(error) => reply.error(Errno::from(error)),
         }
     }
@@ -938,6 +1183,7 @@ impl Filesystem for SdcardFs {
             reply.error(Errno::from(error));
             return;
         }
+        self.scans.queue(&rel);
         match fstat_fd(directory.as_raw_fd()) {
             Ok(stat) => {
                 let ino = self.ensure_node(&rel, &stat);
@@ -1019,6 +1265,7 @@ impl Filesystem for SdcardFs {
                 libc::AT_SYMLINK_NOFOLLOW,
             )
         };
+        self.scans.queue(&rel);
         match stat_rel(&self.root, &rel) {
             Ok(stat) => {
                 let ino = self.ensure_node(&rel, &stat);
@@ -1111,6 +1358,8 @@ impl Filesystem for SdcardFs {
             .lock()
             .expect("state poisoned")
             .rename_prefix(&old_rel, &new_rel, true);
+        self.scans.queue(&old_rel);
+        self.scans.queue(&new_rel);
         reply.ok();
     }
 
@@ -1148,7 +1397,7 @@ impl Filesystem for SdcardFs {
         match open_file_rel(&self.root, &rel, allowed) {
             Ok(file) => match fstat_fd(file.as_raw_fd()) {
                 Ok(stat) if file_type(stat.st_mode) == FileType::RegularFile => {
-                    let fh = self.alloc_handle(file);
+                    let fh = self.alloc_handle(file, rel, false);
                     reply.opened(fh, FopenFlags::empty());
                 }
                 Ok(_) => reply.error(Errno::from_i32(libc::EISDIR)),
@@ -1178,7 +1427,7 @@ impl Filesystem for SdcardFs {
         };
         let size = size.min(16 * 1024 * 1024) as usize;
         let mut buffer = vec![0u8; size];
-        match file.read_at(&mut buffer, offset) {
+        match file.file.read_at(&mut buffer, offset) {
             Ok(read) => reply.data(&buffer[..read]),
             Err(error) => reply.error(Errno::from(error)),
         }
@@ -1203,8 +1452,11 @@ impl Filesystem for SdcardFs {
                 return;
             }
         };
-        match file.write_at(data, offset) {
-            Ok(written) => reply.written(written as u32),
+        match file.file.write_at(data, offset) {
+            Ok(written) => {
+                file.dirty.store(true, Ordering::Release);
+                reply.written(written as u32);
+            }
             Err(error) => reply.error(Errno::from(error)),
         }
     }
@@ -1230,7 +1482,11 @@ impl Filesystem for SdcardFs {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        self.handles.lock().expect("handles poisoned").remove(&fh.0);
+        if let Some(open) = self.handles.lock().expect("handles poisoned").remove(&fh.0) {
+            if open.dirty.load(Ordering::Acquire) {
+                self.scans.queue(&open.rel);
+            }
+        }
         reply.ok();
     }
 
@@ -1242,8 +1498,16 @@ impl Filesystem for SdcardFs {
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
-        match self.handle(fh).and_then(|file| file.sync_all()) {
-            Ok(()) => reply.ok(),
+        match self.handle(fh) {
+            Ok(open) => match open.file.sync_all() {
+                Ok(()) => {
+                    if open.dirty.swap(false, Ordering::AcqRel) {
+                        self.scans.queue(&open.rel);
+                    }
+                    reply.ok();
+                }
+                Err(error) => reply.error(Errno::from(error)),
+            },
             Err(error) => reply.error(Errno::from(error)),
         }
     }
@@ -1409,7 +1673,7 @@ impl Filesystem for SdcardFs {
                 Ok(stat) => {
                     let ino = self.ensure_node(&rel, &stat);
                     let attr = attr_from_stat(ino, &stat, self.host_uid, self.host_gid);
-                    let fh = self.alloc_handle(file);
+                    let fh = self.alloc_handle(file, rel, true);
                     reply.created(&TTL, &attr, Generation(0), fh, FopenFlags::empty());
                 }
                 Err(error) => reply.error(Errno::from(error)),
@@ -1476,6 +1740,7 @@ impl SdcardFs {
             .lock()
             .expect("state poisoned")
             .remove_subtree(&rel);
+        self.scans.queue(&rel);
         reply.ok();
     }
 }
@@ -1549,6 +1814,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         shares.push(Share { name, target, ino });
     }
     let state = State::new(&shares);
+    let scans = ScanQueue::start(args.host_uid);
     let fs = SdcardFs {
         root,
         host_uid: args.host_uid,
@@ -1558,6 +1824,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         share_by_name,
         state: Mutex::new(state),
         handles: Mutex::new(HashMap::new()),
+        scans,
         next_handle: Mutex::new(0),
     };
 
@@ -1633,6 +1900,28 @@ mod tests {
                     com.android.providers.media.module 10082 0 /data/user/0/com.android.providers.media.module\n";
         assert_eq!(media_provider_uid(list), Some(10082));
         assert_eq!(media_provider_uid("com.tencent.mm 10107 0\n"), None);
+    }
+
+    #[test]
+    fn maps_host_media_paths_into_android_shared_storage() {
+        assert_eq!(
+            android_scan_path(Path::new("DCIM/Camera/photo.png")).as_deref(),
+            Some("/storage/emulated/0/DCIM/Camera/photo.png")
+        );
+        assert_eq!(
+            android_scan_path(Path::new("Pictures/holiday.jpg")).as_deref(),
+            Some("/storage/emulated/0/Pictures/holiday.jpg")
+        );
+        assert_eq!(
+            android_scan_path(Path::new("Android/data/com.tencent.mm/a.png")),
+            None
+        );
+        assert_eq!(
+            android_scan_path(Path::new("Android/obb/com.tencent.mm/a.png")),
+            None
+        );
+        assert_eq!(android_scan_path(Path::new("")), None);
+        assert_eq!(android_scan_path(Path::new("../escape.png")), None);
     }
 
     #[test]
