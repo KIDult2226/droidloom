@@ -1,0 +1,27 @@
+[Unit]
+Description=DroidLoom shared storage FUSE view for host user
+After=local-fs.target
+ConditionPathExists=/var/lib/droidloom/users/1001/data/data/media/0
+ConditionPathExists=/var/lib/droidloom/users/1001/data/data/system/packages.list
+
+[Service]
+Type=simple
+RuntimeDirectory=droidloom-sdcard
+RuntimeDirectoryMode=0755
+ExecStartPre=-/bin/sh -c "umount -l /run/droidloom-sdcard 2>/dev/null || true"
+ExecStart=/usr/local/libexec/tb522fu-droidloom-sdcardfs \
+  --source /var/lib/droidloom/users/1001/data/data/media/0 \
+  --mountpoint /run/droidloom-sdcard \
+  --host-uid 1001 --host-gid 1001 \
+  --packages-list /var/lib/droidloom/users/1001/data/data/system/packages.list \
+  --share Download=/home/kidult226/下载 \
+  --share Pictures=/home/kidult226/图片 \
+  --share Documents=/home/kidult226/文档 \
+  --share Music=/home/kidult226/音乐 \
+  --share Movies=/home/kidult226/视频
+ExecStopPost=-/usr/bin/umount -l /run/droidloom-sdcard
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
