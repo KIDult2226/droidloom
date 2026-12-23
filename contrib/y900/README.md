@@ -72,11 +72,12 @@ The resulting SurfaceFlinger restarts caused framework restarts, app exits/freez
 
 - `wrappers/tb522fu-droidloomd`: checksum-gated wrapper passing `--supervisor` to the patched aarch64 supervisor; falls back to packaged binaries after a package update.
 - `wrappers/tb522fu-droidloom-window`: checksum-gated wrapper selecting the patched presenter (back button / wide colour) and falling back to the packaged presenter.
-- `monet/`: Dux/DMS Matugen → Android 10 Monet bridge:
-  - `droidloom-matugen-theme` + user units (`ThemeManagerService` settings payload from `dms-colors.json`).
-  - `overlay/droidloom-monet-overlay` root script fabulating `com.android.shell:DroidloomMonet` via `cmd overlay fabricate` / `enable`; `install-root-overlay.sh` installs it.
-  - The Android 17 image has no `ThemeManagerService`, so the root overlay route is active: reads the newest `~/.cache/dms/dms-colors.json` / `~/.local/state/dms/dms-colors.json` and overrides 98 semantic roles (`system_<role>_light/dark`, 49 roles) plus `colors_dynamic.xml`; verified `cmd overlay lookup --user 0 android android:color/system_primary_light` switched from AOSP `#ff4c5e8b` to Dux `#ff91453b` (dark `#fffd9c8e`, surface light `#fffff4f2`, surface dark `#ff130d0b`).
-  - Overlay timer runs every 15s (was 120s) because a full DroidLoom cell restart loses the fabricated overlay until the next sync; the idempotent script re-fabricates it as soon as Android responds.
+- `monet/`: Dux/DMS Matugen → Android Monet bridge:
+  - `droidloom-matugen-theme` + user units (`ThemeManagerService` settings payload from `dms-colors.json`); inactive on this Android 17 image because it has no `ThemeManagerService`.
+  - `droidloom-monet-overlay` root script fabricating `com.android.shell:DroidloomMonet` via `cmd overlay fabricate` / `enable`; `install-root-overlay.sh` installs it plus `palette-gen/` build output (`droidloom-monet-palette`).
+  - Reads the newest `~/.cache/dms/dms-colors.json` / `~/.local/state/dms/dms-colors.json` for all 49 semantic roles × light/dark (98 items) and reads `~/.config/dms/settings.json` (`matugenScheme`, `matugenSpec`, `matugenContrast`) plus the seed for the Go helper. The helper mirrors DMS `core/internal/matugen/spec.go` (dux-go) and emits the 13 tones × 5 palettes (`system_accent1/2/3`, `system_neutral1/2`) and 10 `system_palette_key_color_*` resources, for 173 framework resources in total. Current seed `#d89133` / `scheme-tonal-spot` / `dms`: 173/173 `cmd overlay lookup` values match the generated XML.
+  - Settings/Compose apps follow the semantic roles live (palette changes recreate them without a restart); Play Store 55's server-driven home feed selects its own baseline Material theme (`bszc` `MATERIAL` instead of `MATERIAL_DYNAMIC_COLOR`) and stays Google blue even though `com.android.vending:color/sud_system_*` resolves through the overlay.
+  - `overlay/droidloom-monet-overlay.path` watches the palette and DMS settings files; `overlay/droidloom-monet-overlay.timer` retries every 15s because a full DroidLoom cell restart loses the fabricated overlay until the next sync. Both path and timer are enabled.
 - `idle-stop/`: optional `droidloom-idle-stop` script + systemd timer to stop Android after 300s with no Android window (keeps running while MPRIS `droidloom_*` is active); not enabled by default.
 - `systemd/50-tb522fu-hwrng.conf`, `55-tb522fu-titlebar.conf`: drop-ins pointing DroidLoom services at the wrappers.
 - `fonts/title-fonts.conf`: font fallback config for the presenter title bar.
@@ -193,5 +194,5 @@ host-shared XDG folders are handled by the supervisor's existing media watcher.
 - Supervisor identity/unit tests and hwrng node verified inside the cell (`/dev/hw_random` 0400 1092:1092, `prng_seeder` starts, host `/dev/hwrng` untouched).
 - Presenter builds and unit tests: title-bar hit box, back-button state machine, placement, touch routing, 10-bit format selection, colour dataspace tests (host/tree build as recorded in `droidloom-port/frame-back/evidence/` and board aarch64 build).
 - Cell restart with `debug.renderengine.backend` removed: `Threaded RenderEngine with SkiaGL Backend (Ganesh)`, zero `RenderEngine` crashes after restart (previously 38 crashes in the crash buffer, every ~2 minutes).
-- Monet overlay: re-applies after cell restart; timer interval 15s; `cmd overlay list` shows `[x] com.android.shell:DroidloomMonet` and framework colors/icon tinting restored.
-- Panel/window: density 400, Settings renders coherent dark Monet theme, icons and text colors normal.
+- Monet overlay: re-applies after cell restart; path + 15s timer active; 173 resource overrides (98 semantic + 65 tonal + 10 palette key colours); verified in Settings light/dark and live palette swaps; Play Store home remains on its server-selected baseline theme.
+- Panel/window: density 400, Settings renders coherent dark/light Monet themes, circular launcher icons in host catalog and window title bars, icons and text colors normal.

@@ -4,7 +4,12 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 src="$here/droidloom-monet-overlay"
 [ -f "$src" ] || src="$here/../droidloom-monet-overlay"
+helper="$here/droidloom-monet-palette"
+[ -f "$helper" ] || helper="$here/palette-gen/droidloom-monet-palette"
 install -Dm755 "$src" /usr/local/libexec/droidloom-monet-overlay
+if [ -x "$helper" ]; then
+    install -Dm755 "$helper" /usr/local/libexec/droidloom-monet-palette
+fi
 install -Dm644 "$here/droidloom-monet-overlay.service" /etc/systemd/system/droidloom-monet-overlay.service
 install -Dm644 "$here/droidloom-monet-overlay.path" /etc/systemd/system/droidloom-monet-overlay.path
 install -Dm644 "$here/droidloom-monet-overlay.timer" /etc/systemd/system/droidloom-monet-overlay.timer

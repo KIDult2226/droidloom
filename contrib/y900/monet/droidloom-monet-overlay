@@ -1,11 +1,20 @@
 #!/bin/bash
 # Apply the Dux/DMS Matugen palette to Android framework resources through
 # OverlayManagerService's root-only "cmd overlay fabricate" interface.
+#
+# Two resource layers are overridden:
+#   - the 49 semantic system_<role>_light/dark roles (Compose Material3 / AOSP
+#     Settings and framework attrs);
+#   - the system_accent1/2/3 and system_neutral1/2 tonal palettes (Material
+#     Components / Play Store dynamic colours), generated from the same
+#     Dux/DMS scheme as dms-colors.json.
 set -u
 PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 HOME_DIR="${DROIDLOOM_THEME_HOME:-/home/kidult226}"
-STATE="/run/droidloom-monet-overlay.sha256"
+STATE="${DROIDLOOM_MONET_STATE:-/run/droidloom-monet-overlay.sha256}"
+LOG="${DROIDLOOM_MONET_LOG:-/run/droidloom-monet-overlay.log}"
 NAME="DroidloomMonet"
+HELPER="${DROIDLOOM_MONET_PALETTE_HELPER:-/usr/local/libexec/droidloom-monet-palette}"
 
 colors=""
 for candidate in \
@@ -19,16 +28,71 @@ done
 [ -n "$colors" ] || exit 0
 command -v jq >/dev/null 2>&1 || exit 0
 
-xml=$(jq -r '
-    ["<overlay>"]
-    + ([.colors.dark | to_entries[] | select(.key != "source_color")
+settings=""
+for candidate in \
+    "$HOME_DIR/.config/dms/settings.json" \
+    "$HOME_DIR/.config/DankMaterialShell/settings.json" \
+    "$HOME_DIR/.config/DMS/settings.json"; do
+    [ -r "$candidate" ] || continue
+    if [ -z "$settings" ] || [ "$candidate" -nt "$settings" ]; then settings="$candidate"; fi
+done
+scheme="scheme-tonal-spot"
+spec="2021"
+contrast="0"
+if [ -n "$settings" ]; then
+    scheme=$(jq -r '.matugenScheme // "scheme-tonal-spot"' "$settings" 2>/dev/null || echo scheme-tonal-spot)
+    spec=$(jq -r '.matugenSpec // "2021"' "$settings" 2>/dev/null || echo 2021)
+    contrast=$(jq -r '.matugenContrast // 0' "$settings" 2>/dev/null || echo 0)
+fi
+
+seed=$(jq -r '
+    (.colors.dark.source_color // .colors.light.source_color
+     // .colors.dark.primary // .colors.light.primary // empty)
+    | sub("^#"; "") | ("#" + .)
+' "$colors" 2>/dev/null)
+case "$seed" in
+    \#[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]) ;;
+    *) seed="" ;;
+esac
+
+inner=$(jq -r '
+    ([.colors.dark | to_entries[] | select(.key != "source_color")
         | "  <item target=\"color/system_\(.key)_dark\" value=\"0xff\(.value | sub("^#"; ""))\" />"])
     + ([.colors.light | to_entries[] | select(.key != "source_color")
         | "  <item target=\"color/system_\(.key)_light\" value=\"0xff\(.value | sub("^#"; ""))\" />"])
-    + ["</overlay>"]
     | .[]
 ' "$colors" 2>/dev/null)
-[ -n "$xml" ] || exit 0
+[ -n "$inner" ] || exit 0
+
+palette_items=""
+if [ -n "$seed" ] && [ -x "$HELPER" ]; then
+    palette_items=$("$HELPER" --seed "$seed" --scheme "$scheme" --spec "$spec" --contrast "$contrast" 2>/dev/null) || palette_items=""
+fi
+# Fallback for configurations the DMS in-process generator does not cover
+# (notably scheme-smart or an older DMS without a matching spec): matugen's
+# own JSON palette output still keeps the tonal hues aligned.
+if [ -z "$palette_items" ] && [ -n "$seed" ] && command -v matugen >/dev/null 2>&1; then
+    fallback_scheme="$scheme"
+    [ "$fallback_scheme" = "scheme-smart" ] && fallback_scheme="scheme-tonal-spot"
+    palette_json=$(matugen color hex "$seed" --dry-run --json hex -t "$fallback_scheme" -m dark 2>/dev/null) || palette_json=""
+    if [ -n "$palette_json" ]; then
+        palette_items=$(printf '%s' "$palette_json" | jq -r '
+            def tone($t): (100 - ($t | tonumber / 10)) | tostring;
+            ([["accent1","primary"],["accent2","secondary"],["accent3","tertiary"],
+              ["neutral1","neutral"],["neutral2","neutral_variant"]]) as $pairs
+            | ([0,10,50,100,200,300,400,500,600,700,800,900,1000]) as $suffixes
+            | $pairs[] as $pair
+            | $suffixes[] as $s
+            | ($pair[1]) as $name
+            | (tone($s)) as $t
+            | "  <item target=\"color/system_\($pair[0])_\($s)\" value=\"0xff\(.palettes[$name][$t].color | sub("^#"; ""))\" />"
+        ' 2>/dev/null) || palette_items=""
+    fi
+fi
+if [ -z "$palette_items" ]; then
+    echo "droidloom-monet-overlay: tonal palette unavailable (seed=$seed scheme=$scheme spec=$spec)" >&2
+fi
+xml=$(printf '<overlay>\n%s\n%s\n</overlay>\n' "$inner" "$palette_items")
 hash=$(printf '%s\n' "$xml" | sha256sum | awk '{print $1}')
 
 if [ "${1:-}" = "--print" ]; then
@@ -54,12 +118,12 @@ fi
 # the cell root instead of piping it through /system/bin/sh.
 printf '%s\n' "$xml" > "/proc/$pid/root/data/local/tmp/droidloom-monet.xml" || exit 0
 if ! nsenter_cmd /system/bin/cmd overlay fabricate --target android --name "$NAME" \
-        --file /data/local/tmp/droidloom-monet.xml >/run/droidloom-monet-overlay.log 2>&1; then
+        --file /data/local/tmp/droidloom-monet.xml >"$LOG" 2>&1; then
     echo "droidloom-monet-overlay: fabricate failed" >&2
-    cat /run/droidloom-monet-overlay.log >&2 || true
+    cat "$LOG" >&2 || true
     exit 0
 fi
 nsenter_cmd /system/bin/cmd overlay enable --user 0 "com.android.shell:$NAME" \
-    >>/run/droidloom-monet-overlay.log 2>&1 || true
+    >>"$LOG" 2>&1 || true
 printf '%s\n' "$hash" > "$STATE"
-logger -t droidloom-monet-overlay "applied palette from $colors sha256=$hash"
+logger -t droidloom-monet-overlay "applied palette from $colors seed=$seed scheme=$scheme spec=$spec sha256=$hash"
