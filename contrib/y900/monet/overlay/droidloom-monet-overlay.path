@@ -8,6 +8,10 @@ PathChanged=/home/kidult226/.local/state/dms/dms-colors.json
 PathModified=/home/kidult226/.local/state/dms/dms-colors.json
 PathChanged=/home/kidult226/.local/state/DankMaterialShell/dms-colors.json
 PathModified=/home/kidult226/.local/state/DankMaterialShell/dms-colors.json
+PathChanged=/home/kidult226/.config/dms/settings.json
+PathModified=/home/kidult226/.config/dms/settings.json
+PathChanged=/home/kidult226/.config/DankMaterialShell/settings.json
+PathModified=/home/kidult226/.config/DankMaterialShell/settings.json
 Unit=droidloom-monet-overlay.service
 
 [Install]
