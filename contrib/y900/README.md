@@ -179,10 +179,14 @@ sudo systemctl daemon-reload && sudo systemctl enable --now tb522fu-droidloom-sd
 
 Dux Files bookmarks (user config `~/.config/dfiles/bookmarks.json`) include
 `DroidLoom 存储` (`/run/droidloom-sdcard`) and per-app shortcuts for QQ,
-WeChat, Coolapk, HaKa Comic and Genshin Impact. App icons are extracted from
-the installed APKs into `~/.local/share/icons/hicolor/192x192/apps/droidloom-*.png`.
-Android MediaStore does not scan host-created files automatically; direct
-file/path access works immediately, while gallery indexing needs a scan.
+WeChat and Coolapk. App icons are extracted from the installed APKs into
+`~/.local/share/icons/hicolor/192x192/apps/droidloom-*.png`.
+
+Host-originated creates, writes, renames and deletes through the bridge are
+queued and sent to Android's framework as `MEDIA_SCAN`; `DroidloomMediaScan`
+calls `MediaProvider.scan_file` for each changed `/storage/emulated/0/...`
+path, so gallery and media indexes update within a second. Writes to the five
+host-shared XDG folders are handled by the supervisor's existing media watcher.
 
 ## Verification performed
 

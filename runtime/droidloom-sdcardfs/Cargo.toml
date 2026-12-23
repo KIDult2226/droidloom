@@ -9,8 +9,10 @@ repository.workspace = true
 
 [dependencies]
 clap.workspace = true
+droidloom-task-control = { path = "../../graphics/droidloom-task-control" }
 fuser = "0.23.0"
 libc.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
