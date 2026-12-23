@@ -1,0 +1,21 @@
+[package]
+name = "droidloom-sdcardfs"
+description = "Read-write FUSE bridge exposing an Android cell's shared storage to the host user"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+clap.workspace = true
+fuser = "0.23.0"
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints.rust]
+unsafe_code = "allow"
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"

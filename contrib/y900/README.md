@@ -150,6 +150,40 @@ non-killing protocol stub. To cover real host memory pressure without imposing
   `would run am kill-all via nsenter target=...`; normal live sample was idle
   (`avail≈4825 MiB, PSI some=0.41, droidloom≈4981 MiB`) and killed nothing.
 
+### 9. Host view of Android shared storage (`runtime/droidloom-sdcardfs`)
+
+`droidloom-sdcardfs` is a small root FUSE bridge that exposes the cell's
+`/sdcard` backing (`.../data/media/0`) at `/run/droidloom-sdcard`, with
+`~/DroidLoom/SDCard` as a stable symlink. Host code sees every entry as the
+host user, while the bridge writes the ownership Android expects:
+
+- files under `Android/data/<pkg>` and `Android/obb/<pkg>` inherit the package
+  UID/GID (for example QQ `10114:1078`);
+- other shared-storage files get MediaProvider's UID and the parent directory
+  group (for example `10082:1023`);
+- `Download`, `Pictures`, `Documents`, `Music`, `Movies` remain symlinks to the
+  already-shared host XDG folders, matching Android's overlaid view.
+
+Build and deploy:
+
+```sh
+cargo build --release --target aarch64-unknown-linux-gnu -p droidloom-sdcardfs
+sudo install -m 0755 target/aarch64-unknown-linux-gnu/release/droidloom-sdcardfs \
+  /usr/local/libexec/tb522fu-droidloom-sdcardfs
+sudo install -m 0644 contrib/y900/sdcardfs/tb522fu-droidloom-sdcardfs.service \
+  /etc/systemd/system/tb522fu-droidloom-sdcardfs.service
+sudo install -D -m 0644 contrib/y900/sdcardfs/70-tb522fu-sdcardfs.conf \
+  /etc/systemd/system/droidloomd.service.d/70-tb522fu-sdcardfs.conf
+sudo systemctl daemon-reload && sudo systemctl enable --now tb522fu-droidloom-sdcardfs
+```
+
+Dux Files bookmarks (user config `~/.config/dfiles/bookmarks.json`) include
+`DroidLoom 存储` (`/run/droidloom-sdcard`) and per-app shortcuts for QQ,
+WeChat, Coolapk, HaKa Comic and Genshin Impact. App icons are extracted from
+the installed APKs into `~/.local/share/icons/hicolor/192x192/apps/droidloom-*.png`.
+Android MediaStore does not scan host-created files automatically; direct
+file/path access works immediately, while gallery indexing needs a scan.
+
 ## Verification performed
 
 - Supervisor identity/unit tests and hwrng node verified inside the cell (`/dev/hw_random` 0400 1092:1092, `prng_seeder` starts, host `/dev/hwrng` untouched).

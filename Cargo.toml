@@ -18,6 +18,7 @@ members = [
     "runtime/droidloom-contracts",
     "runtime/droidloom-doctor",
     "runtime/droidloom-supervisor",
+    "runtime/droidloom-sdcardfs",
     "runtime/droidloom-window-policy",
     "graphics/droidloom-composer",
     "graphics/droidloom-denial-ipc",
