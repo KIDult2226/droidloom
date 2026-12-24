@@ -21,8 +21,12 @@ mod input;
 mod input_ffi;
 mod input_keys;
 #[allow(unsafe_code)]
+mod logging;
+#[allow(unsafe_code)]
 mod task_ffi;
 mod tasks;
+
+pub(crate) use logging::error as log_error;
 
 /// Version shared with the Java adapter. A mismatched pair must not start WMS.
 pub const ABI_VERSION: i32 = 1;

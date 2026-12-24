@@ -1,5 +1,6 @@
 //! Owned, root-authenticated framework RPC, coalesced catalog events and the
 //! credential prompts the host shows for the framework.
+use crate::log_error;
 use droidloom_denial_ipc::identity::{is_host_root, peer_credentials};
 use droidloom_task_control::framework as wire;
 use std::{
@@ -375,7 +376,7 @@ pub extern "C" fn droidloom_framework_start() -> bool {
     match start(Path::new("/dev/socket/droidloom-framework"), is_host_root) {
         Ok(state) => STATE.set(state).is_ok(),
         Err(error) => {
-            eprintln!("Droidloom framework startup: {error}");
+            log_error(format_args!("Droidloom framework startup: {error}"));
             false
         }
     }
