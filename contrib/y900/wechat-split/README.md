@@ -51,6 +51,12 @@ Example patch application after verifying the original SHA-256:
 printf '\x11\xaf\x01\x94' | dd of=/path/to/libinputflinger.so bs=1 seek=$((0x3cd670)) conv=notrunc
 ```
 
+The Dec 24 logging-fix rebuild includes this patch and is released as
+`y900-inputflinger-20261224` (`SHA-256 90c827c5…`); it is installed via a
+`/etc/droidloom/cell.json` override instead of modifying the runtime file.
+See [`../inputflinger/README.md`](../inputflinger/README.md). The offset and
+hashes above describe the Dec 17 directly-patched runtime copy.
+
 ## Draggable divider (`androidx.window.extensions.jar` override)
 
 DroidLoom loads `/system_ext/framework/androidx.window.extensions.jar` for
