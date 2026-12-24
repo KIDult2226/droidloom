@@ -1,6 +1,7 @@
 /* Copyright 2026 Droidloom. SPDX-License-Identifier: GPL-3.0-or-later */
 package com.android.server.wm;
 
+import android.app.UriGrantsManager;
 import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipDescription;
@@ -8,6 +9,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.graphics.Rect;
+import android.net.Uri;
 import android.os.Binder;
 import android.os.Handler;
 import android.os.HandlerThread;
@@ -22,7 +24,10 @@ import android.view.IWindow;
 import android.view.SurfaceControl;
 import android.view.View;
 import com.android.internal.view.IDragAndDropPermissions;
+import com.android.server.LocalServices;
+import com.android.server.uri.UriGrantsManagerInternal;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 
 /**
  * Android-originated drags cross the presenter's Wayland drag channel. The
@@ -35,6 +40,8 @@ final class DroidloomDragBridge {
     private static final String ACTION_START = "com.android.droidloom.action.START_ANDROID_DRAG";
     private static final String ACTION_CANCEL = "com.android.droidloom.action.CANCEL_ANDROID_DRAG";
     private static final String ACTION_EVENT = "com.android.droidloom.action.ANDROID_DRAG_EVENT";
+    private static final String ACTION_SYSTEM_START =
+            "com.android.droidloom.action.START_SYSTEM_DRAG";
     private static final int EVENT_TIMEOUT_MS = 1500;
     private static final int DROP_TIMEOUT_MS = 5000;
     private static final int KNOWN_TOKEN_LIMIT = 128;
@@ -56,11 +63,17 @@ final class DroidloomDragBridge {
         HandlerThread thread = new HandlerThread("DroidloomDrag");
         thread.start();
         mHandler = new Handler(thread.getLooper());
+        IntentFilter events = new IntentFilter(ACTION_EVENT);
+        events.addAction(ACTION_SYSTEM_START);
         mAtm.mContext.registerReceiver(new BroadcastReceiver() {
             @Override public void onReceive(Context context, Intent intent) {
-                onSystemUiEvent(intent);
+                if (intent != null && ACTION_SYSTEM_START.equals(intent.getAction())) {
+                    onSystemStart(intent);
+                } else {
+                    onSystemUiEvent(intent);
+                }
             }
-        }, new IntentFilter(ACTION_EVENT), android.Manifest.permission.STATUS_BAR_SERVICE, mHandler,
+        }, events, android.Manifest.permission.STATUS_BAR_SERVICE, mHandler,
                 Context.RECEIVER_EXPORTED);
     }
 
@@ -75,6 +88,7 @@ final class DroidloomDragBridge {
         final ClipData data;
         final ClipDescription description;
         final DragAndDropPermissionsHandler exportPermissions;
+        final boolean system;
         final ArraySet<IBinder> notified = new ArraySet<>();
         final ArrayMap<IBinder, IWindow> clients = new ArrayMap<>();
         IBinder currentTarget;
@@ -90,7 +104,7 @@ final class DroidloomDragBridge {
 
         Session(String id, IBinder token, long taskId, IWindow sourceClient, IBinder sourceBinder,
                 int sourceUid, int flags, ClipData data,
-                DragAndDropPermissionsHandler exportPermissions) {
+                DragAndDropPermissionsHandler exportPermissions, boolean system) {
             this.id = id;
             this.token = token;
             this.taskId = taskId;
@@ -101,6 +115,7 @@ final class DroidloomDragBridge {
             this.data = data;
             this.description = data.getDescription();
             this.exportPermissions = exportPermissions;
+            this.system = system;
         }
 
         int eventFlags() {
@@ -158,7 +173,7 @@ final class DroidloomDragBridge {
         final float startX = Math.max(0f, Math.min(touchX, Math.max(0, bounds.width() - 1)));
         final float startY = Math.max(0f, Math.min(touchY, Math.max(0, bounds.height() - 1)));
         final Session session = new Session(id, token, task.mTaskId, source.mClient,
-                source.mClient.asBinder(), callerUid, flags, data, exportPermissions);
+                source.mClient.asBinder(), callerUid, flags, data, exportPermissions, false);
         synchronized (mLock) {
             if (!mSessions.isEmpty()) {
                 releaseQuietly(exportPermissions);
@@ -178,6 +193,86 @@ final class DroidloomDragBridge {
         return token;
     }
 
+    /**
+     * A system-wide gesture (long-press text/image) starts a drag without an
+     * app having called View.startDragAndDrop. The originating task still
+     * supplies the Wayland origin surface and the Android task id.
+     */
+    private void onSystemStart(Intent intent) {
+        if (!DroidloomTaskBackend.ENABLED || intent == null) return;
+        final String id = intent.getStringExtra("id");
+        final ClipData data = intent.getParcelableExtra("clip", ClipData.class);
+        final long extraTask = intent.getLongExtra("task", -1);
+        final String packageName = intent.getStringExtra("package");
+        final float touchX = intent.getFloatExtra("x", 0f);
+        final float touchY = intent.getFloatExtra("y", 0f);
+        if (id == null || !id.matches("[A-Za-z0-9-]{1,96}") || data == null) return;
+        final int sourceUid;
+        try {
+            sourceUid = mAtm.mContext.getPackageManager().getPackageUid(
+                    "com.android.systemui", 0);
+        } catch (Exception error) {
+            Slog.w(TAG, "System drag: SystemUI package unavailable", error);
+            return;
+        }
+        final IWindow client;
+        final IBinder sourceBinder;
+        final long taskId;
+        final Rect bounds;
+        synchronized (mWms.mGlobalLock) {
+            Task task = null;
+            if (extraTask > 0 && extraTask <= Integer.MAX_VALUE) {
+                task = findSystemDragTask((int) extraTask, packageName);
+            }
+            if (task == null && packageName != null) {
+                task = findSystemDragTask(-1, packageName);
+            }
+            if (task == null) return;
+            taskId = task.mTaskId;
+            bounds = new Rect(task.getBounds());
+            final ActivityRecord top = task.getTopNonFinishingActivity();
+            final WindowState window = top == null ? null : top.findMainWindow();
+            client = window == null ? null : window.mClient;
+            sourceBinder = client == null ? null : client.asBinder();
+        }
+        final IBinder token = new Binder();
+        final float startX = Math.max(0f, Math.min(touchX, Math.max(0, bounds.width() - 1)));
+        final float startY = Math.max(0f, Math.min(touchY, Math.max(0, bounds.height() - 1)));
+        final Session session = new Session(id, token, taskId, client, sourceBinder,
+                sourceUid, View.DRAG_FLAG_GLOBAL | View.DRAG_FLAG_GLOBAL_URI_READ, data, null,
+                true);
+        synchronized (mLock) {
+            if (!mSessions.isEmpty()) return;
+            mSessions.put(id, session);
+            mTokens.put(token, session);
+            rememberTokenLocked(token);
+        }
+        session.startTimeout = () -> {
+            synchronized (mLock) {
+                if (session.active && !session.hadHostContact) finishSessionLocked(session, false);
+            }
+        };
+        mHandler.post(() -> beginSession(session, startX, startY));
+        mHandler.postDelayed(session.startTimeout, EVENT_TIMEOUT_MS);
+    }
+
+    private Task findSystemDragTask(int taskId, String packageName) {
+        final Task[] found = new Task[1];
+        mAtm.mRootWindowContainer.forAllLeafTasks(task -> {
+            if (found[0] != null || task == null || !task.isAttached() || task.mUserId != 0
+                    || task.getDisplayId() != 0 || !task.isLeafTask()
+                    || !task.isActivityTypeStandard() || task.realActivity == null) return;
+            if (taskId > 0 && task.mTaskId != taskId) return;
+            if (taskId <= 0 && (packageName == null
+                    || !packageName.equals(task.realActivity.getPackageName()))) return;
+            if (found[0] == null || (task.isFocused()
+                    && !found[0].isFocused())) {
+                found[0] = task;
+            }
+        }, true);
+        return found[0];
+    }
+
     private void rememberTokenLocked(IBinder token) {
         if (mKnownTokens.add(token)) {
             mKnownTokenOrder.addLast(token);
@@ -191,12 +286,14 @@ final class DroidloomDragBridge {
         synchronized (mLock) {
             if (!session.active || mSessions.get(session.id) != session) return;
         }
-        sendEvent(session.sourceClient, DragEvent.ACTION_DRAG_STARTED, x, y, session.eventFlags(),
-                session.description, session.data, null);
-        synchronized (mLock) {
-            if (!session.active) return;
-            session.notified.add(session.sourceBinder);
-            session.clients.put(session.sourceBinder, session.sourceClient);
+        if (!session.system && session.sourceClient != null) {
+            sendEvent(session.sourceClient, DragEvent.ACTION_DRAG_STARTED, x, y,
+                    session.eventFlags(), session.description, session.data, null);
+            synchronized (mLock) {
+                if (!session.active) return;
+                session.notified.add(session.sourceBinder);
+                session.clients.put(session.sourceBinder, session.sourceClient);
+            }
         }
         Intent start = new Intent(ACTION_START);
         start.setPackage("com.android.systemui");
@@ -320,6 +417,7 @@ final class DroidloomDragBridge {
             finishById(id, false);
             return;
         }
+        grantDropUris(session.data, session.sourceUid, target.packageName, target.user);
         synchronized (mLock) {
             if (!session.active || mSessions.get(id) != session) return;
             if (!session.notified.contains(target.binder)) {
@@ -397,6 +495,34 @@ final class DroidloomDragBridge {
         if (length <= 0) return 0f;
         if (!Float.isFinite(value)) return length / 2f;
         return Math.max(0f, Math.min(value, 1f)) * Math.max(0, length - 1);
+    }
+
+    private void grantDropUris(ClipData data, int sourceUid, String targetPackage,
+            int targetUser) {
+        if (data == null) return;
+        final ArrayList<Uri> uris = new ArrayList<>();
+        data.collectUris(uris);
+        if (uris.isEmpty()) return;
+        final UriGrantsManagerInternal grants =
+                LocalServices.getService(UriGrantsManagerInternal.class);
+        if (grants == null) return;
+        final IBinder owner = grants.newUriPermissionOwner("droidloom-drag");
+        for (Uri uri : uris) {
+            try {
+                UriGrantsManager.getService().grantUriPermissionFromOwner(owner, sourceUid,
+                        targetPackage, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION, 0, targetUser);
+            } catch (Exception error) {
+                Slog.w(TAG, "Drag URI grant failed", error);
+            }
+        }
+        mHandler.postDelayed(() -> {
+            try {
+                grants.revokeUriPermissionFromOwner(owner, null,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION, 0);
+            } catch (Exception error) {
+                Slog.w(TAG, "Drag URI revoke failed", error);
+            }
+        }, 30_000);
     }
 
     boolean handleDropResult(IWindow window, boolean consumed) {

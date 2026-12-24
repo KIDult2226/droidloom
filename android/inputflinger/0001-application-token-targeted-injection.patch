@@ -56,6 +56,7 @@ index 8f2571f..4edfe78 100644
 -    if (entry.injectionState->targetUid != window->getInfo()->ownerUid) {
 -        return "Injected event targeted at uid " + uid.toString() +
 +    if (entry.injectionState->targetApplicationToken != nullptr &&
++        !window->getInfo()->isSpy() &&
 +        window->getApplicationToken() != entry.injectionState->targetApplicationToken) {
 +        return "Injected event targeted at an application token would be dispatched to window '" +
 +                window->getName() + "' belonging to another application token.";
@@ -166,7 +167,7 @@ index 8f2571f..4edfe78 100644
 -        std::vector<sp<WindowInfoHandle>> newTouchedWindows =
 -                findTouchedSpyWindowsAt(displayId, x, y, isStylus, entry.deviceId, mWindowInfos);
 +        std::vector<sp<WindowInfoHandle>> newTouchedWindows;
-+        if (targetApplicationToken == nullptr) {
++        if (targetApplicationToken == nullptr || newTouchedWindowHandle != nullptr) {
 +            newTouchedWindows = findTouchedSpyWindowsAt(displayId, x, y, isStylus, entry.deviceId,
 +                                                        mWindowInfos);
 +        }

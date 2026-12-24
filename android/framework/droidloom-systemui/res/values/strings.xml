@@ -1,0 +1,4 @@
+<resources>
+    <string name="super_drag_label">DroidLoom 超级拖拽</string>
+    <string name="super_drag_description">长按应用中的文字或图片，可拖到中转站或其他应用。</string>
+</resources>

@@ -101,7 +101,7 @@ android_app {
     srcs: ["android/framework/droidloom-systemui/src/**/*.java",
         "android/framework/host-channels/src/**/*.java",
         "android/framework/cpu-placement/src/com/android/droidloom/runtime/CpuPlacement.java"],
-    resource_dirs: [],
+    resource_dirs: ["android/framework/droidloom-systemui/res"],
     jni_libs: ["libdroidloom_widgets_jni"],
     use_embedded_native_libs: true,
     platform_apis: true,
