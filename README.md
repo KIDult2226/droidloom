@@ -3,13 +3,16 @@
 >
 > **通用 / Universal**
 > - Supervisor exports `/dev/hw_random` (0400 `prng_seeder`) inside the cell so Android's `prng_seeder` starts instead of hanging.
-> - Wayland presenter: title-bar hit-box fix, CSD back button with multi-finger-safe touch routing, 10-bit `ABGR2101010`/`XRGB2101010` window formats and colour-space regression tests.
+> - Wayland presenter: title-bar hit-box fix, CSD back button with multi-finger-safe touch routing, 10-bit `ABGR2101010`/`XRGB2101010` window formats and colour-space regression tests; CJK title-bar centering and font-face index loading.
+> - Shared-storage FUSE bridge for Android storage with MediaStore rescan triggers; cross-app/Wayland drag-and-drop with URI lifetime and paste fallback; inputflinger stdio-lock fix for window-policy error paths; RAM-scaled PSI memory-pressure thresholds and THP madvise.
 > - Runtime helpers under [`contrib/y900/`](contrib/y900/): Matugen → Android Monet overlay bridge, idle-stop, network isolation, audit/acceptance tools.
 >
 > **Y900 / TB522FU 专用 / specific**
 > - TB522FU tablet identity (400 dpi, `Lenovo Legion Y900 13`, codename `y900`, `persist.sys.app.layout=tablet`, Turnip submit-thread workaround); QQ / WeChat tablet login.
 > - ActivityEmbedding parallel view for Settings and WeChat (draggable divider override + split touch routing fix); Dux Matugen Monet dynamic colours (`cmd overlay fabricate`, 98 semantic roles + 65 tonal + 10 palette key colours from the DMS scheme); circular adaptive icons via framework `config_icon_mask` in the vendor `DroidloomFrameworkDisplayOverlay` RRO, shared by `AdaptiveIconDrawable` and SettingsLib `AdaptiveIconShapeDrawable`.
-> - Removed the `debug.renderengine.backend=skiavkthreaded` experiment (SurfaceFlinger GaneshVkRenderEngine crash loop); default GaneshGL backend is kept.
+> - Removed the `debug.renderengine.backend=skiavkthreaded` experiment (SurfaceFlinger GaneshVkRenderEngine crash loop); default GaneshGL backend is kept; memory-pressure thresholds cover 8+128/12+256/16+512 SKUs.
+>
+> **Branch**: `main` (`d8ca0a6`) · **Release**: [`y900-inputflinger-20261224`](https://github.com/KIDult2226/droidloom/releases/tag/y900-inputflinger-20261224) (`libinputflinger.so`, `apply-inputflinger.sh`, `SHA256SUMS`; previous `y900-icon-mask-20261224`) · local package `droidloom-y900-inputflinger`.
 >
 > **Detailed notes / evidence**: [`contrib/y900/README.md`](contrib/y900/README.md) · [`contrib/y900/wechat-split/README.md`](contrib/y900/wechat-split/README.md) · **Support**: Arch Linux ARM64 aarch64 (Y900).
 
