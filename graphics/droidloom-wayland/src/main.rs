@@ -137,6 +137,19 @@ const OLDER_DENIAL_PHONE_INSETS: (u32, u32) = (48, 24);
 /// How long a task keeps its composition targets after `SurfaceFlinger` last
 /// composed it: the time `SurfaceFlinger` keeps its `RenderEngine` after a draw.
 const IDLE_TARGETS: Duration = Duration::from_secs(10);
+/// Wait briefly after touch-down before asking Android for its window
+/// screenshot; ordinary taps release first, while long-press menus have not
+/// appeared yet.
+const SUPER_CAPTURE_DELAY: Duration = Duration::from_millis(100);
+/// A held gesture becomes a drag only after this long, matching the long-press
+/// menus applications show.
+const SUPER_LONG_PRESS: Duration = Duration::from_millis(430);
+/// Cancel the application's own long-press handling just before Android's
+/// default long-press timeout so its context menu never opens under the drag.
+const SUPER_APP_CANCEL_DELAY: Duration = Duration::from_millis(330);
+/// Touch movement in fixed 16.16 surface pixels that cancels a tap or starts
+/// the drag once the long-press delay elapsed.
+const SUPER_SLOP_FIXED: f64 = 14.0 * 65536.0;
 const LEFT_BUTTON: u32 = 0x110;
 const FRACTIONAL_SCALE_DENOMINATOR: u32 = 120;
 const MAX_BUFFER_DIMENSION: u32 = 16_384;
@@ -426,6 +439,18 @@ struct Contact {
     position_fixed: (i32, i32),
 }
 
+#[derive(Clone)]
+struct SuperGesture {
+    token: String,
+    touch_id: i32,
+    object: TaskObjectId,
+    android_task: u64,
+    down_fixed: (i32, i32),
+    down_at: Instant,
+    capture_requested: bool,
+    app_cancelled: bool,
+}
+
 impl Contact {
     fn event(self, action: TouchAction) -> InputEvent {
         InputEvent::Touch {
@@ -459,6 +484,7 @@ struct App {
     colour: colour::Colour,
     clipboard: clipboard::Clipboard,
     clipboard_inputs: VecDeque<(TaskObjectId, InputEvent, u64)>,
+    paste_after: Option<(Instant, TaskObjectId)>,
     text_input: text_input::TextInput,
     links: links::Links,
     host_open: host_open::HostOpen,
@@ -518,6 +544,8 @@ struct App {
     focused: Option<TaskObjectId>,
     pointer_contact: Option<Contact>,
     touch_contacts: BTreeMap<i32, Contact>,
+    super_gesture: Option<SuperGesture>,
+    super_token_seq: u64,
     // Touch and mouse share Android's injected pointer device; keys are separate.
     motion_times: input_time::Stream,
     key_times: input_time::Stream,
@@ -2642,6 +2670,7 @@ impl App {
     }
 
     fn clear_contacts(&mut self) {
+        self.super_gesture = None;
         clear_contact_state(
             &mut self.pointer_contact,
             &mut self.touch_contacts,
@@ -2650,6 +2679,7 @@ impl App {
     }
 
     fn retire_contacts(&mut self, object: Option<TaskObjectId>) {
+        self.super_gesture = None;
         if let Some(object) = object {
             let route = self.tasks.get(&object).and_then(|task| task.input_route);
             if let Some(route) = route {
@@ -2714,6 +2744,226 @@ impl App {
         self.clipboard.clear_drag_serial();
     }
 
+    fn begin_super_gesture(
+        &mut self,
+        touch_id: i32,
+        object: TaskObjectId,
+        down_fixed: (i32, i32),
+    ) {
+        let Some(task) = self.tasks.get(&object) else {
+            return;
+        };
+        if task.package == BOOTSTRAP_PACKAGE
+            || task.package == "com.android.droidloom.home"
+            || task.android_task.is_none()
+        {
+            return;
+        }
+        let Some(android_task) = task.android_task else {
+            return;
+        };
+        self.super_token_seq = self.super_token_seq.wrapping_add(1);
+        let token = format!("{}-{}", std::process::id(), self.super_token_seq);
+        self.super_gesture = Some(SuperGesture {
+            token,
+            touch_id,
+            object,
+            android_task,
+            down_fixed,
+            down_at: Instant::now(),
+            capture_requested: false,
+            app_cancelled: false,
+        });
+    }
+
+    /// Stop the Android app's own long-press handling as soon as the drag
+    /// threshold elapses, without waiting for the screenshot/analysis result.
+    /// The Wayland touch stays active so the presenter can still start a drag.
+    fn cancel_super_gesture_app(&mut self, gesture: &SuperGesture) {
+        if !self.touch_contacts.contains_key(&gesture.touch_id) {
+            return;
+        }
+        if self
+            .endpoint
+            .as_ref()
+            .is_some_and(DenialEndpoint::direct_input)
+        {
+            let Some(route) = self.tasks.get(&gesture.object).and_then(|task| task.input_route)
+            else {
+                return;
+            };
+            match monotonic_timestamp_nanos() {
+                Ok(timestamp) => {
+                    if let Err(error) = self.direct_input.retire_route(route, timestamp) {
+                        eprintln!("Droidloom input retirement: {error}");
+                    }
+                }
+                Err(error) => {
+                    eprintln!("Droidloom input retirement: {error}");
+                    self.direct_input.disconnect();
+                }
+            }
+        } else if self.endpoint.is_some() {
+            if let Some(contact) = self.touch_contacts.get(&gesture.touch_id).copied()
+                && let Ok(timestamp) = self.synthesized_time()
+            {
+                let result =
+                    self.send_input(contact.object, contact.event(TouchAction::Cancel), timestamp);
+                if let Err(error) = result {
+                    eprintln!("Droidloom input retirement: {error}");
+                }
+            }
+        }
+    }
+
+    fn normalized_super_position(
+        &self,
+        object: TaskObjectId,
+        fixed: (i32, i32),
+    ) -> Option<(f64, f64)> {
+        let (width, height) = self.tasks.get(&object)?.logical_size?;
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let x = f64::from(fixed.0) / 65536.0 / f64::from(width);
+        let y = f64::from(fixed.1) / 65536.0 / f64::from(height);
+        Some((x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)))
+    }
+
+    fn super_gesture_deadline(&self) -> Option<Instant> {
+        let gesture = self.super_gesture.as_ref()?;
+        let now = Instant::now();
+        if !gesture.capture_requested {
+            return Some(gesture.down_at + SUPER_CAPTURE_DELAY);
+        }
+        let cancel_deadline = gesture.down_at + SUPER_APP_CANCEL_DELAY;
+        if !gesture.app_cancelled && now < cancel_deadline {
+            return Some(cancel_deadline);
+        }
+        let press_deadline = gesture.down_at + SUPER_LONG_PRESS;
+        if now < press_deadline {
+            return Some(press_deadline);
+        }
+        let wait_limit = gesture.down_at + Duration::from_secs(4);
+        (now < wait_limit).then(|| (now + Duration::from_millis(40)).min(wait_limit))
+    }
+
+    fn pump_superdrag(&mut self, qh: &QueueHandle<App>) {
+        let Some(gesture) = self.super_gesture.clone() else {
+            return;
+        };
+        if !gesture.capture_requested
+            && Instant::now() >= gesture.down_at + SUPER_CAPTURE_DELAY
+        {
+            let Some((nx, ny)) =
+                self.normalized_super_position(gesture.object, gesture.down_fixed)
+            else {
+                self.super_gesture = None;
+                return;
+            };
+            if self
+                .clipboard
+                .request_super_capture(&gesture.token, gesture.android_task, nx, ny)
+            {
+                if let Some(current) = self.super_gesture.as_mut()
+                    && current.token == gesture.token
+                {
+                    current.capture_requested = true;
+                }
+            } else {
+                self.super_gesture = None;
+                return;
+            }
+        }
+        self.maybe_start_superdrag(qh);
+    }
+
+    fn maybe_start_superdrag(&mut self, qh: &QueueHandle<App>) {
+        let Some(gesture) = self.super_gesture.clone() else {
+            return;
+        };
+        let now = Instant::now();
+        let elapsed = now.duration_since(gesture.down_at);
+        if elapsed >= SUPER_APP_CANCEL_DELAY && !gesture.app_cancelled {
+            self.cancel_super_gesture_app(&gesture);
+            if let Some(current) = self.super_gesture.as_mut()
+                && current.token == gesture.token
+            {
+                current.app_cancelled = true;
+            }
+        }
+        if elapsed < SUPER_LONG_PRESS {
+            return;
+        }
+        if elapsed > Duration::from_secs(4)
+            || !self.touch_contacts.contains_key(&gesture.touch_id)
+        {
+            self.super_gesture = None;
+            return;
+        }
+        let Some(clip) = self
+            .clipboard
+            .take_super_clip(&gesture.token, format!("super-drag-{}", gesture.token))
+        else {
+            if !gesture.app_cancelled {
+                self.cancel_super_gesture_app(&gesture);
+                if let Some(current) = self.super_gesture.as_mut()
+                    && current.token == gesture.token
+                {
+                    current.app_cancelled = true;
+                }
+            }
+            return;
+        };
+        let Some(surface) = self
+            .tasks
+            .get(&gesture.object)
+            .and_then(TaskWindow::surface)
+            .cloned()
+        else {
+            self.super_gesture = None;
+            return;
+        };
+        let pending = clipboard::PendingDrag {
+            source_task: gesture.android_task,
+            clip,
+            super_drag: true,
+        };
+        let compositor = &self.compositor;
+        let shm = &self.shm;
+        let started = self
+            .clipboard
+            .start_drag_source(pending, &surface, qh, compositor, shm);
+        self.super_gesture = None;
+        eprintln!("Droidloom super drag: started={started} token={}", gesture.token);
+        if started {
+            self.retire_contacts(Some(gesture.object));
+        }
+    }
+
+    fn note_super_motion(
+        &mut self,
+        touch_id: i32,
+        object: TaskObjectId,
+        fixed: (i32, i32),
+    ) {
+        let Some(gesture) = self.super_gesture.as_mut() else {
+            return;
+        };
+        if gesture.touch_id != touch_id || gesture.object != object {
+            return;
+        }
+        let dx = f64::from(fixed.0 - gesture.down_fixed.0);
+        let dy = f64::from(fixed.1 - gesture.down_fixed.1);
+        if (dx * dx + dy * dy).sqrt() <= SUPER_SLOP_FIXED {
+            return;
+        }
+        if Instant::now().duration_since(gesture.down_at) < SUPER_LONG_PRESS {
+            // An ordinary scroll or swipe before the long-press threshold.
+            self.super_gesture = None;
+        }
+    }
+
     /// Nanoseconds for an event of `device` with the compositor's `millis`,
     /// at full precision when the compositor sent the full time.
     fn input_time(
@@ -2775,8 +3025,65 @@ impl App {
         }
     }
 
-    /// Paste the clipboard into the task that accepted a host drag-and-drop.
-    fn paste_after_drop(&mut self, object: TaskObjectId) -> Result<(), PresenterError> {
+    /// Focus a drop target at its drop position, then paste the clipboard.
+    /// Android edit boxes usually need a touch before they accept Ctrl+V.
+    fn paste_after_drop(
+        &mut self,
+        object: TaskObjectId,
+        position: Option<(f64, f64)>,
+    ) -> Result<(), PresenterError> {
+        if !self.tasks.contains_key(&object) {
+            return Ok(());
+        }
+        if self.focused != Some(object) {
+            self.set_focus(Some(object))?;
+        }
+        eprintln!(
+            "Droidloom paste tap: object={} position={position:?} logical={:?}",
+            object.0,
+            self.tasks.get(&object).and_then(|task| task.logical_size)
+        );
+        if let Some((nx, ny)) = position
+            && let Some((width, height)) = self
+                .tasks
+                .get(&object)
+                .and_then(|task| task.logical_size)
+        {
+            let (x_fixed, y_fixed) = self.fixed_position(
+                object,
+                (
+                    nx.clamp(0.0, 1.0) * f64::from(width),
+                    ny.clamp(0.0, 1.0) * f64::from(height),
+                ),
+            );
+            let contact = Contact {
+                object,
+                pointer_id: 0,
+                position_fixed: (x_fixed, y_fixed),
+            };
+            let base = monotonic_timestamp_nanos()?;
+            let down = self.send_input(
+                object,
+                contact.event(TouchAction::Down),
+                base,
+            )?;
+            if down {
+                let _ = self.send_input(
+                    object,
+                    contact.event(TouchAction::Up),
+                    base + 20_000_000,
+                )?;
+                self.paste_after = Some((
+                    Instant::now() + Duration::from_millis(180),
+                    object,
+                ));
+            }
+            return Ok(());
+        }
+        self.send_paste_keys(object)
+    }
+
+    fn send_paste_keys(&mut self, object: TaskObjectId) -> Result<(), PresenterError> {
         if !self.tasks.contains_key(&object) {
             return Ok(());
         }
@@ -2810,6 +3117,23 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    fn paste_deadline(&self) -> Option<Instant> {
+        self.paste_after.map(|(at, _)| at)
+    }
+
+    fn flush_paste(&mut self) {
+        let Some((at, object)) = self.paste_after else {
+            return;
+        };
+        if Instant::now() < at {
+            return;
+        }
+        self.paste_after = None;
+        if let Err(error) = self.send_paste_keys(object) {
+            eprintln!("Droidloom drag-and-drop paste: {error}");
+        }
     }
 
     /// Send one event stamped with its hardware time on the shared monotonic clock.
@@ -4291,6 +4615,9 @@ impl TouchHandler for App {
             Ok(true) => {
                 self.touch_contacts.insert(id, contact);
                 self.clipboard.drag_serial(_serial);
+                if others == 0 {
+                    self.begin_super_gesture(id, object, contact.position_fixed);
+                }
             }
             Ok(false) => {}
         }
@@ -4307,6 +4634,13 @@ impl TouchHandler for App {
     ) {
         if self.touch.as_ref() != Some(_touch) {
             return;
+        }
+        if self
+            .super_gesture
+            .as_ref()
+            .is_some_and(|gesture| gesture.touch_id == id)
+        {
+            self.super_gesture = None;
         }
         if self.take_swallowed(id) {
             return;
@@ -4333,7 +4667,7 @@ impl TouchHandler for App {
     fn motion(
         &mut self,
         _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
         _touch: &wl_touch::WlTouch,
         time: u32,
         id: i32,
@@ -4349,6 +4683,11 @@ impl TouchHandler for App {
             return;
         };
         contact.position_fixed = self.fixed_position(contact.object, position);
+        self.note_super_motion(id, contact.object, contact.position_fixed);
+        self.maybe_start_superdrag(qh);
+        if !self.touch_contacts.contains_key(&id) {
+            return;
+        }
         let sent = self
             .input_time(input_time::Device::Touch, time)
             .and_then(|time| {
@@ -4551,6 +4890,7 @@ fn run() -> Result<(), PresenterError> {
             &qh,
         )?,
         clipboard_inputs: VecDeque::new(),
+        paste_after: None,
         text_input: text_input::TextInput::new(
             socket_path.with_file_name("text-input.sock"),
             globals.bind(&qh, 1..=2, ()).ok(),
@@ -4603,6 +4943,8 @@ fn run() -> Result<(), PresenterError> {
         focused: None,
         pointer_contact: None,
         touch_contacts: BTreeMap::new(),
+        super_gesture: None,
+        super_token_seq: 0,
         motion_times: input_time::Stream::default(),
         key_times: input_time::Stream::default(),
         input_timestamps: input_time::Timestamps::new(globals.bind(&qh, 1..=1, ()).ok()),
@@ -4647,7 +4989,14 @@ fn run_presenter_loop(
         app.pump_content_threads();
         app.drain_layers(&qh, &mut layer_tasks)?;
         app.pump_text_input();
+        app.flush_paste();
         app.clipboard.pump(&qh);
+        if let Some(object) = app.clipboard.take_focus_request() {
+            if let Err(error) = app.set_focus(Some(object)) {
+                eprintln!("Droidloom drag focus: {error}");
+            }
+        }
+        app.pump_superdrag(&qh);
         while let Some(pending) = app.clipboard.take_pending_drag() {
             let object = app.tasks.iter().find_map(|(object, task)| {
                 (task.android_task == Some(pending.source_task) && !task.closing)
@@ -4666,8 +5015,8 @@ fn run_presenter_loop(
             app.clipboard
                 .start_drag_source(pending, &surface, &qh, compositor, shm);
         }
-        if let Some(object) = app.clipboard.take_paste_target() {
-            if let Err(error) = app.paste_after_drop(object) {
+        if let Some((object, position)) = app.clipboard.take_paste_target() {
+            if let Err(error) = app.paste_after_drop(object, position) {
                 eprintln!("Droidloom drag-and-drop paste: {error}");
             }
         }
@@ -4851,8 +5200,12 @@ fn poll_sources(
     let clipboard_deadline = (!app.clipboard_inputs.is_empty())
         .then(|| app.clipboard.unblock_deadline())
         .flatten();
+    let super_deadline = app.super_gesture_deadline();
+    let paste_deadline = app.paste_deadline();
     let deadline = clipboard_deadline
         .into_iter()
+        .chain(super_deadline)
+        .chain(paste_deadline)
         .chain(fallback_deadline)
         .chain(stall_deadline)
         .chain(hide_deadline)

@@ -2,6 +2,7 @@
 //! compositors and Android.
 mod backend;
 mod drag;
+mod superdrag;
 mod wire;
 use backend::{Backend, Offer, OfferData, Source};
 const BUILD_COMPATIBILITY: &str = "DROIDLOOM_CLIPBOARD_ABI=2;";
@@ -11,7 +12,7 @@ use smithay_client_toolkit::compositor::CompositorState;
 use smithay_client_toolkit::shm::slot::{Buffer as ShmBuffer, SlotPool};
 use smithay_client_toolkit::shm::Shm;
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fs::{self, File},
     io::{self, Read, Write},
     os::{
@@ -75,6 +76,7 @@ enum Event {
     DragClip(u64, io::Result<Clip>),
     DragCancel(u64, String),
     DragDisconnected(u64),
+    SuperAnalyzed(String, io::Result<superdrag::Payload>),
 }
 struct DndOffer {
     offer: wl_data_offer::WlDataOffer,
@@ -105,6 +107,7 @@ fn normalize_dnd_position(
 pub(crate) struct PendingDrag {
     pub source_task: u64,
     pub clip: Clip,
+    pub super_drag: bool,
 }
 
 struct OutgoingDrag {
@@ -116,6 +119,7 @@ struct OutgoingDrag {
     target_task: Option<u64>,
     drop_sent: bool,
     wayland_finished: bool,
+    super_drag: bool,
 }
 
 struct DragIcon {
@@ -207,14 +211,16 @@ pub(super) struct Clipboard {
     pending_since: Option<Instant>,
     dnd: Option<DndOffer>,
     dnd_sequence: u64,
-    paste_after_import: Option<(String, TaskObjectId)>,
-    late_paste_import: Option<(String, TaskObjectId)>,
-    paste_ready: Option<TaskObjectId>,
+    paste_after_import: Option<(String, TaskObjectId, Option<(f64, f64)>)>,
+    late_paste_import: Option<(String, TaskObjectId, Option<(f64, f64)>)>,
+    paste_ready: Option<(TaskObjectId, Option<(f64, f64)>)>,
     drag: drag::DragBridge,
     drag_serial: Option<u32>,
     pending_drag: Option<PendingDrag>,
     outgoing: Option<OutgoingDrag>,
     retired_drags: VecDeque<(Instant, Arc<Clip>)>,
+    super_candidates: HashMap<String, superdrag::Payload>,
+    focus_request: Option<TaskObjectId>,
 }
 impl Clipboard {
     #[cfg(test)]
@@ -302,7 +308,20 @@ impl Clipboard {
             pending_drag: None,
             outgoing: None,
             retired_drags: VecDeque::new(),
+            super_candidates: HashMap::new(),
+            focus_request: None,
         })
+    }
+    pub fn request_super_capture(&self, id: &str, task: u64, nx: f64, ny: f64) -> bool {
+        self.drag.send(Message::SuperCapture {
+            id: id.to_string(),
+            task,
+            nx,
+            ny,
+        })
+    }
+    pub fn take_super_clip(&mut self, token: &str, id: String) -> Option<wire::Clip> {
+        self.super_candidates.remove(token)?.into_clip(id)
     }
     pub fn seat(&mut self, seat: &wl_seat::WlSeat, qh: &QueueHandle<App>) {
         self.backend.seat(seat, qh);
@@ -416,10 +435,12 @@ impl Clipboard {
                 );
             }
             let id = outgoing.id.clone();
+            let super_drag = outgoing.super_drag;
             if let Some(outgoing) = self.outgoing.as_mut() {
                 outgoing.internal_target = true;
                 outgoing.target_task = Some(task);
             }
+            self.focus_request = Some(target);
             self.dnd = Some(DndOffer {
                 offer,
                 target,
@@ -429,7 +450,9 @@ impl Clipboard {
                 surface_size,
                 internal: true,
             });
-            self.send_drag(Message::TargetHover { id, task, x, y });
+            if !super_drag {
+                self.send_drag(Message::TargetHover { id, task, x, y });
+            }
             return;
         }
         let Some(target) = target else {
@@ -450,6 +473,7 @@ impl Clipboard {
                 wl_data_device_manager::DndAction::Copy,
             );
         }
+        self.focus_request = Some(target);
         self.dnd = Some(DndOffer {
             offer,
             target,
@@ -463,12 +487,13 @@ impl Clipboard {
     pub fn dnd_leave(&mut self) {
         if let Some(dnd) = self.dnd.take() {
             if dnd.internal {
-                let id = self.outgoing.as_ref().map(|out| out.id.clone());
-                if let Some(id) = id
-                    && self
-                        .outgoing
-                        .as_ref()
-                        .is_some_and(|out| out.internal_target)
+                let outgoing = self
+                    .outgoing
+                    .as_ref()
+                    .filter(|out| out.internal_target)
+                    .map(|out| (out.id.clone(), out.super_drag));
+                if let Some((id, super_drag)) = outgoing
+                    && !super_drag
                 {
                     self.send_drag(Message::TargetLeave { id });
                 }
@@ -494,23 +519,56 @@ impl Clipboard {
         let Some(task) = task else {
             return;
         };
-        let Some(id) = self
+        let Some((id, super_drag)) = self
             .outgoing
             .as_ref()
             .filter(|out| out.internal_target)
-            .map(|out| out.id.clone())
+            .map(|out| (out.id.clone(), out.super_drag))
         else {
             return;
         };
-        self.send_drag(Message::TargetHover { id, task, x, y });
+        if !super_drag {
+            self.send_drag(Message::TargetHover { id, task, x, y });
+        }
     }
     pub fn dnd_drop(&mut self) {
         let Some(dnd) = self.dnd.take() else {
             return;
         };
         if dnd.internal {
-            let id = self.outgoing.as_ref().map(|out| out.id.clone());
-            if let (Some(id), Some(task)) = (id, dnd.android_task) {
+            let outgoing = self
+                .outgoing
+                .as_ref()
+                .map(|out| (out.id.clone(), out.super_drag, (*out.clip).clone()));
+            let Some((id, super_drag, mut clip)) = outgoing else {
+                let _ = dnd.offer.finish();
+                dnd.offer.destroy();
+                return;
+            };
+            if super_drag {
+                if let Some(task) = dnd.android_task {
+                    eprintln!(
+                        "Droidloom super drop: task={task} position={:?} size={:?}",
+                        dnd.position, dnd.surface_size
+                    );
+                    let target = dnd.target;
+                    clip.description.drag_task =
+                        if clip.description.blobs.is_empty() { None } else { Some(task) };
+                    clip.description.drag_x = Some(dnd.position.0);
+                    clip.description.drag_y = Some(dnd.position.1);
+                    let clip_id = clip.description.id.clone();
+                    let position = Some((dnd.position.0, dnd.position.1));
+                    if clip.description.drag_task.is_some() {
+                        self.paste_after_import = None;
+                        self.late_paste_import = Some((clip_id, target, position));
+                    } else {
+                        self.paste_after_import = Some((clip_id, target, position));
+                        self.late_paste_import = None;
+                    }
+                    self.paste_ready = None;
+                    self.import(clip);
+                }
+            } else if let Some(task) = dnd.android_task {
                 self.send_drag(Message::TargetDrop {
                     id,
                     task,
@@ -604,6 +662,7 @@ impl Clipboard {
             self.reject_drag(&id);
             return false;
         };
+        let super_drag = pending.super_drag;
         let clip = Arc::new(pending.clip);
         let icon = drag_icon(compositor, shm, clip.description.preview.as_deref(), qh);
         let source = self.backend.start_drag(
@@ -628,6 +687,7 @@ impl Clipboard {
             target_task: None,
             drop_sent: false,
             wayland_finished: false,
+            super_drag,
         });
         true
     }
@@ -757,8 +817,11 @@ impl Clipboard {
             events.send(Event::Native(rev, result));
         });
     }
-    pub fn take_paste_target(&mut self) -> Option<TaskObjectId> {
+    pub fn take_paste_target(&mut self) -> Option<(TaskObjectId, Option<(f64, f64)>)> {
         self.paste_ready.take()
+    }
+    pub fn take_focus_request(&mut self) -> Option<TaskObjectId> {
+        self.focus_request.take()
     }
     pub fn notify_ready(&mut self, descriptors: &[libc::pollfd]) {
         let fds = self.fds();
@@ -867,11 +930,12 @@ impl Clipboard {
                     // drops that the target never reads may request a deferred
                     // Ctrl+V, while plain text drops paste after the ack.
                     let id = clip.description.id.clone();
+                    let position = clip.description.drag_x.zip(clip.description.drag_y);
                     if clip.description.drag_task.is_some() {
                         self.paste_after_import = None;
-                        self.late_paste_import = Some((id, target));
+                        self.late_paste_import = Some((id, target, position));
                     } else {
-                        self.paste_after_import = Some((id, target));
+                        self.paste_after_import = Some((id, target, position));
                         self.late_paste_import = None;
                     }
                     self.paste_ready = None;
@@ -905,10 +969,10 @@ impl Clipboard {
                     if self.awaiting.as_ref() == Some(&id) {
                         self.awaiting = None;
                         self.pending_since = None;
-                        if let Some((pending, target)) = self.paste_after_import.take() {
-                            if pending == id {
-                                self.paste_ready = Some(target);
-                            }
+                        if let Some((pending, target, position)) = self.paste_after_import.take()
+                            && pending == id
+                        {
+                            self.paste_ready = Some((target, position));
                         }
                     }
                 }
@@ -918,10 +982,10 @@ impl Clipboard {
                     if self
                         .late_paste_import
                         .as_ref()
-                        .is_some_and(|(pending, _)| pending == &id)
-                        && let Some((_, target)) = self.late_paste_import.take()
+                        .is_some_and(|(pending, _, _)| pending == &id)
+                        && let Some((_, target, position)) = self.late_paste_import.take()
                     {
-                        self.paste_ready = Some(target);
+                        self.paste_ready = Some((target, position));
                     }
                 }
                 Event::Disconnected(connection) if connection == self.connection => {
@@ -932,6 +996,65 @@ impl Clipboard {
                     self.paste_ready = None;
                     self.pending_since = None;
                     eprintln!("Droidloom clipboard: Android disconnected");
+                }
+                Event::SuperAnalyzed(token, Ok(payload)) => {
+                    if self.super_candidates.len() >= 8 {
+                        self.super_candidates.clear();
+                    }
+                    self.super_candidates.insert(token, payload);
+                }
+                Event::SuperAnalyzed(_, Err(error)) => {
+                    eprintln!("Droidloom super drag: screenshot analysis failed: {error}");
+                }
+                Event::DragClip(connection, Ok(clip))
+                    if connection == self.drag.connection()
+                        && clip.description.id.starts_with("super-shot-") =>
+                {
+                    let token = clip.description.id["super-shot-".len()..].to_string();
+                    if token.is_empty() || clip.files.len() != 1 {
+                        continue;
+                    }
+                    let metadata = clip.description.text.clone().unwrap_or_default();
+                    let parsed = serde_json::from_str::<serde_json::Value>(&metadata).ok();
+                    let nx = parsed
+                        .as_ref()
+                        .and_then(|value| value.get("nx"))
+                        .and_then(|value| value.as_f64())
+                        .unwrap_or(0.5);
+                    let ny = parsed
+                        .as_ref()
+                        .and_then(|value| value.get("ny"))
+                        .and_then(|value| value.as_f64())
+                        .unwrap_or(0.5);
+                    let hint = parsed.as_ref().and_then(|value| {
+                        let kind = value.get("hint").and_then(|item| item.as_str())?;
+                        let text = value
+                            .get("hintText")
+                            .and_then(|item| item.as_str())
+                            .map(str::to_owned);
+                        let bounds = value.get("hintBounds").and_then(|item| item.as_array()).and_then(
+                            |items| {
+                                let values: Vec<f64> = items
+                                    .iter()
+                                    .filter_map(|entry| entry.as_f64())
+                                    .collect();
+                                (values.len() == 4)
+                                    .then(|| (values[0], values[1], values[2], values[3]))
+                            },
+                        );
+                        Some(superdrag::Hint {
+                            kind: kind.to_string(),
+                            text,
+                            bounds,
+                        })
+                    });
+                    let screenshot = clip.files[0].clone();
+                    let directory = self.directory.path().to_path_buf();
+                    let events = self.events.clone();
+                    spawn_background("dl-super-analyze", move || {
+                        let result = superdrag::analyze(&screenshot, nx, ny, &directory, hint);
+                        events.send(Event::SuperAnalyzed(token, result));
+                    });
                 }
                 Event::DragClip(connection, Ok(clip))
                     if connection == self.drag.connection() =>
@@ -948,6 +1071,7 @@ impl Clipboard {
                     if let Some(old) = self.pending_drag.replace(PendingDrag {
                         source_task,
                         clip,
+                        super_drag: false,
                     }) {
                         self.reject_drag(&old.clip.description.id);
                     }
@@ -981,6 +1105,7 @@ impl Clipboard {
                     self.drag.disconnect(connection);
                     self.pending_drag = None;
                     self.cancel_outgoing();
+                    self.super_candidates.clear();
                     eprintln!("Droidloom drag-and-drop: Android drag channel disconnected");
                 }
                 _ => {}
@@ -1333,15 +1458,25 @@ fn drag_icon(
     if rgba.len() < pixels.checked_mul(4)? {
         return None;
     }
-    let mut pool = SlotPool::new(pixels.checked_mul(4)?, shm).ok()?;
-    let (buffer, canvas) = pool
-        .create_buffer(
-            width as i32,
-            height as i32,
-            (width as i32).checked_mul(4)?,
-            wl_shm::Format::Argb8888,
-        )
-        .ok()?;
+    let mut pool = match SlotPool::new(pixels.checked_mul(4)?, shm) {
+        Ok(pool) => pool,
+        Err(error) => {
+            eprintln!("Droidloom drag icon: pool error {error:?}");
+            return None;
+        }
+    };
+    let (buffer, canvas) = match pool.create_buffer(
+        width as i32,
+        height as i32,
+        (width as i32).checked_mul(4)?,
+        wl_shm::Format::Argb8888,
+    ) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("Droidloom drag icon: buffer error {error:?}");
+            return None;
+        }
+    };
     for i in 0..pixels {
         let r = u32::from(rgba[i * 4]);
         let g = u32::from(rgba[i * 4 + 1]);

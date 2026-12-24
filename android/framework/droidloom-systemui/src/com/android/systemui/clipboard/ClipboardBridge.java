@@ -48,11 +48,12 @@ public final class ClipboardBridge implements AutoCloseable {
     public ClipboardBridge(Context context){
         this.context=context;
         clipboard=context.getSystemService(ClipboardManager.class);
-        directory=new File(context.getCacheDir(), "droidloom-clipboard");
+        directory=new File("/data/local/tmp/droidloom-clipboard");
     }
     public void start(){
         if(!android.os.SystemProperties.getBoolean("ro.vendor.droidloom.surfaceflinger_tasks",false))return;
         directory.mkdirs();
+        try{android.system.Os.chmod(directory.getPath(),0777);}catch(Exception ignored){}
         File[] old=directory.listFiles();if(old!=null)for(File f:old)if(f.isFile())f.delete();
         clipboard.addPrimaryClipChangedListener(listener);
         new Thread(this::connect,"droidloom-clipboard").start();
@@ -244,6 +245,7 @@ public final class ClipboardBridge implements AutoCloseable {
                 ClipData.Item item=new ClipData.Item(text,html,null,first);
                 ClipData clip=new ClipData(description,item);
                 for(int i=1;i<blobs.length();i++)clip.addItem(new ClipData.Item(ClipboardProvider.uri(id,i,blobs.getJSONObject(i).getString("name"))));
+                for(File file:data.files)try{android.system.Os.chmod(file.getPath(),0644);}catch(Exception ignored){}
                 ClipboardProvider.replace(data);imported=id;lastObserved=null;clipboard.setPrimaryClip(clip);
                 dragClip=clip;
             }

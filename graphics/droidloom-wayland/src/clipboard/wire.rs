@@ -12,7 +12,7 @@ pub const MAX_TEXT: usize = 1024 * 1024;
 pub const MAX_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_FILES: usize = 64;
 const MAX_FRAME: usize = 3 * MAX_TEXT + 65536;
-const MAX_PREVIEW: usize = 512 * 1024;
+pub const MAX_PREVIEW: usize = 512 * 1024;
 const CHUNK: usize = 65536;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -106,6 +106,7 @@ pub enum Message {
     TargetLeave { id: String },
     TargetDrop { id: String, task: u64, x: f64, y: f64 },
     SourceCancel { id: String },
+    SuperCapture { id: String, task: u64, nx: f64, ny: f64 },
 }
 pub enum Received {
     Message(Message),
