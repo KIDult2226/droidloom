@@ -30,4 +30,9 @@
         <item>com.android.location.fused</item>
         <item>com.google.android.gms</item>
     </string-array>
+    <!-- Droidloom has no launcher/ThemePicker icon-shape picker. Set Android's
+         framework adaptive-icon mask directly so AdaptiveIconDrawable and
+         SettingsLib's AdaptiveIconShapeDrawable use a circular mask
+         system-wide. Both read this string resource. -->
+    <string name="config_icon_mask" translatable="false">"M 50 0 A 50 50 0 1 1 50 100 A 50 50 0 1 1 50 0 Z"</string>
 </resources>
