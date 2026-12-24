@@ -19,9 +19,28 @@ INTERVAL="${DROIDLOOM_MP_INTERVAL:-5}"
 SAMPLES="${DROIDLOOM_MP_SAMPLES:-2}"
 PSI_SOME_THRESHOLD="${DROIDLOOM_MP_PSI_SOME:-10.0}"
 PSI_FULL_THRESHOLD="${DROIDLOOM_MP_PSI_FULL:-3.0}"
-AVAILABLE_MB_THRESHOLD="${DROIDLOOM_MP_AVAILABLE_MB:-1536}"
-SEVERE_AVAILABLE_MB="${DROIDLOOM_MP_SEVERE_MB:-512}"
-MIN_DROIDLOOM_MB="${DROIDLOOM_MP_MIN_GROUP_MB:-1024}"
+# Defaults scale with MemTotal so 12+256 machines do not use the 16+512
+# reference thresholds blindly.  Reference 16GB (~13GiB usable): 1536/512/1024.
+_mem_total_kb=$(awk -v k="MemTotal" '$1 == k":" { print $2; exit }' /proc/meminfo 2>/dev/null || true)
+_mem_total_mb=$(( ${_mem_total_kb:-0} / 1024 ))
+if (( _mem_total_mb > 0 )); then
+    _default_avail=$(( _mem_total_mb * 11 / 100 ))
+    (( _default_avail > 1536 )) && _default_avail=1536
+    (( _default_avail < 768 )) && _default_avail=768
+    _default_severe=$(( _mem_total_mb * 4 / 100 ))
+    (( _default_severe > 512 )) && _default_severe=512
+    (( _default_severe < 256 )) && _default_severe=256
+    _default_min_group=$(( _mem_total_mb * 8 / 100 ))
+    (( _default_min_group > 1024 )) && _default_min_group=1024
+    (( _default_min_group < 512 )) && _default_min_group=512
+else
+    _default_avail=1536
+    _default_severe=512
+    _default_min_group=1024
+fi
+AVAILABLE_MB_THRESHOLD="${DROIDLOOM_MP_AVAILABLE_MB:-$_default_avail}"
+SEVERE_AVAILABLE_MB="${DROIDLOOM_MP_SEVERE_MB:-$_default_severe}"
+MIN_DROIDLOOM_MB="${DROIDLOOM_MP_MIN_GROUP_MB:-$_default_min_group}"
 COOLDOWN_SECONDS="${DROIDLOOM_MP_COOLDOWN:-30}"
 DRY_RUN="${DROIDLOOM_MP_DRY_RUN:-0}"
 ONCE="${DROIDLOOM_MP_ONCE:-0}"
