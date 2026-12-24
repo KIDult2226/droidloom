@@ -80,6 +80,10 @@ public final class DragBridge implements AutoCloseable {
         }
     }
 
+    public static DragBridge getInstance() {
+        return sInstance;
+    }
+
     public DragBridge(Context context) {
         this.context = context;
         directory = new File(context.getCacheDir(), "droidloom-drag");
@@ -203,6 +207,12 @@ public final class DragBridge implements AutoCloseable {
                     Log.i(TAG, "target_drop id=" + id);
                     clearActive(id);
                     broadcastTarget("drop", id, message);
+                } else if ("super_capture".equals(type)) {
+                    com.android.systemui.drag.SuperDragService.requestCapture(
+                            id,
+                            message.optLong("task", -1),
+                            message.optDouble("nx", 0.5),
+                            message.optDouble("ny", 0.5));
                 }
             }
         } catch (Exception error) {
@@ -239,6 +249,38 @@ public final class DragBridge implements AutoCloseable {
                 }
             }
             message(out, new JSONObject().put("type", "end").put("id", clip.id));
+        }
+    }
+
+    public void sendSuperShot(String token, String metadata, File file) {
+        if (token == null || token.isEmpty() || file == null || !file.isFile()
+                || file.length() <= 0) {
+            if (file != null) file.delete();
+            return;
+        }
+        try {
+            String id = "super-shot-" + token;
+            JSONObject desc = new JSONObject()
+                    .put("id", id)
+                    .put("base", 0)
+                    .put("text", metadata)
+                    .put("html", JSONObject.NULL)
+                    .put("blobs", new JSONArray().put(new JSONObject()
+                            .put("name", "window.png")
+                            .put("mime", "image/png")
+                            .put("size", file.length())));
+            validate(desc);
+            ClipboardBridge.Stored data = new ClipboardBridge.Stored(desc);
+            data.files.add(file);
+            if (socket == null) {
+                data.close();
+                Log.w(TAG, "super screenshot dropped: no host connection id=" + id);
+                return;
+            }
+            queue.put(new ClipJob(id, data));
+        } catch (Throwable error) {
+            try { file.delete(); } catch (Throwable ignored) { }
+            Log.w(TAG, "super screenshot send failed: " + error);
         }
     }
 
