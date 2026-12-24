@@ -1,5 +1,6 @@
 //! Narrow C ABI for the JNI adapter. Framework strings are copied before I/O.
 
+use crate::log_error;
 use crate::tasks::{Backend, Binding, CommandBinding, CommandStream, Task, CONTROL_SOCKET};
 use std::sync::{Mutex, OnceLock};
 
@@ -41,7 +42,7 @@ pub unsafe extern "C" fn droidloom_task_next_command(out: *mut CommandBinding) -
         let (serial, command) = match stream.next() {
             Ok(command) => command,
             Err(error) => {
-                eprintln!("Droidloom task command stream: {error}");
+                log_error(format_args!("Droidloom task command stream: {error}"));
                 return false;
             }
         };
@@ -141,7 +142,7 @@ pub unsafe extern "C" fn droidloom_task_register(
                 true
             }
             Err(error) => {
-                eprintln!("Droidloom task registration: {error}");
+                log_error(format_args!("Droidloom task registration: {error}"));
                 false
             }
         }
@@ -159,7 +160,7 @@ pub extern "C" fn droidloom_task_retire(id: i32, incarnation: i64) -> bool {
     with_backend(|b| match b.retire(id, incarnation) {
         Ok(()) => true,
         Err(error) => {
-            eprintln!("Droidloom task retirement: {error}");
+            log_error(format_args!("Droidloom task retirement: {error}"));
             false
         }
     })

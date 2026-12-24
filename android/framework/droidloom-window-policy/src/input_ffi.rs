@@ -1,5 +1,6 @@
 //! Owned FDs and Binder-token handles at the native `InputFlinger` boundary.
 use crate::input::{Engine, Event, RoutedEvent, Target};
+use crate::log_error;
 use droidloom_denial_ipc::{IpcError, SeqPacket, SeqPacketListener};
 use droidloom_input_protocol::{decode, Record, RECORD_BYTES};
 use std::{
@@ -91,10 +92,10 @@ impl State {
             // the state lock retains the token allocation throughout this call.
             let accepted = unsafe { (sink.inject)(sink.context, event, token) };
             if !accepted {
-                eprintln!(
+                log_error(format_args!(
                     "Droidloom native input dispatch rejected kind {} action {}",
                     event.kind, event.action
-                );
+                ));
             }
             return accepted;
         }
@@ -423,7 +424,7 @@ fn listen(handle: &Handle, listener: SeqPacketListener, path: Option<SocketPath>
                 return;
             }
             if let Err(error) = receive(&listener, &receiver) {
-                eprintln!("Droidloom native input: {error}");
+                log_error(format_args!("Droidloom native input: {error}"));
             }
             let mut ended = state();
             ended.reset();
@@ -569,7 +570,9 @@ fn receive(listener: &SeqPacketListener, wake: &SeqPacket) -> Result<(), String>
                 Record::Input(sample) => match state.process(sample) {
                     Ok(()) => {} // accepted, suppressed or stale task incarnation
                     Err(error) => {
-                        eprintln!("Droidloom native input sample rejected: {error}");
+                        log_error(format_args!(
+                            "Droidloom native input sample rejected: {error}"
+                        ));
                         state.reset();
                     }
                 },

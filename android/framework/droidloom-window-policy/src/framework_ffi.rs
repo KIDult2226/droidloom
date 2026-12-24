@@ -1,5 +1,6 @@
 //! Owned, root-authenticated framework RPC, coalesced catalog events and the
 //! credential prompts the host shows for the framework.
+use crate::log_error;
 use droidloom_task_control::framework as wire;
 use std::{
     collections::VecDeque,
@@ -387,7 +388,7 @@ pub extern "C" fn droidloom_framework_start() -> bool {
     match start(Path::new("/dev/socket/droidloom-framework"), 0) {
         Ok(state) => STATE.set(state).is_ok(),
         Err(error) => {
-            eprintln!("Droidloom framework startup: {error}");
+            log_error(format_args!("Droidloom framework startup: {error}"));
             false
         }
     }
