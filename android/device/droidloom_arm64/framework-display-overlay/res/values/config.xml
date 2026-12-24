@@ -33,4 +33,9 @@
     <!-- Stay within Denial's 22 logical px tile clip at default 230 dpiPerScale (~15.3 dp). -->
     <dimen name="system_app_widget_background_radius">15dp</dimen>
     <dimen name="system_app_widget_inner_radius">8dp</dimen>
+    <!-- Droidloom has no launcher/ThemePicker icon-shape picker. Set Android's
+         framework adaptive-icon mask directly so AdaptiveIconDrawable and
+         SettingsLib's AdaptiveIconShapeDrawable use a circular mask
+         system-wide. Both read this string resource. -->
+    <string name="config_icon_mask" translatable="false">"M 50 0 A 50 50 0 1 1 50 100 A 50 50 0 1 50 0 Z"</string>
 </resources>

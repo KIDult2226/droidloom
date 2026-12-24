@@ -18,9 +18,7 @@ import android.content.pm.ResolveInfo;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
-import android.graphics.Paint;
 import android.graphics.PorterDuff;
-import android.graphics.PorterDuffXfermode;
 import android.graphics.drawable.Drawable;
 import android.util.Base64;
 
@@ -52,7 +50,6 @@ import java.util.TreeSet;
 final class DroidloomApplicationCatalog {
     private static final int MIN_ICON_SIZE = 16;
     private static final int MAX_ICON_SIZE = 512;
-    private static final String ICON_SHAPE = "round";
     private static final Set<String> HIDDEN_PACKAGES = new HashSet<>(Arrays.asList(
             "android.droidloom.bootstrap",
             "com.android.launcher3",
@@ -89,7 +86,7 @@ final class DroidloomApplicationCatalog {
             entry.put("name", label);
             entry.put("package", component.getPackageName());
             entry.put("component", component.flattenToString());
-            entry.put("icon_key", iconKey(packageManager, component) + ":" + ICON_SHAPE + ":"
+            entry.put("icon_key", iconKey(packageManager, component) + ":"
                     + Integer.toHexString(context.getResources().getConfiguration().getLocales().toLanguageTags().hashCode()));
             // Only a package's first launcher entry takes its links.
             if (linked.add(component.getPackageName())) {
@@ -150,16 +147,6 @@ final class DroidloomApplicationCatalog {
         canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR);
         setCenteredBounds(drawable, size);
         drawable.draw(canvas);
-        Bitmap maskBitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
-        Canvas maskCanvas = new Canvas(maskBitmap);
-        Paint circle = new Paint(Paint.ANTI_ALIAS_FLAG);
-        circle.setColor(Color.BLACK);
-        maskCanvas.drawCircle(size / 2f, size / 2f, size / 2f, circle);
-        Paint mask = new Paint(Paint.ANTI_ALIAS_FLAG);
-        mask.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.DST_IN));
-        canvas.drawBitmap(maskBitmap, 0f, 0f, mask);
-        mask.setXfermode(null);
-        maskBitmap.recycle();
         ByteArrayOutputStream encoded = new ByteArrayOutputStream();
         if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, encoded)) {
             bitmap.recycle();
