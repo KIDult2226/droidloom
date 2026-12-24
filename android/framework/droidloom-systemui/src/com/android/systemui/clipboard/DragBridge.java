@@ -70,10 +70,20 @@ public final class DragBridge implements AutoCloseable {
     private String activeId;
     private long sequence;
     private BroadcastReceiver receiver;
+    private static volatile DragBridge sInstance;
+
+    public static boolean hasActiveDrag() {
+        DragBridge instance = sInstance;
+        if (instance == null) return false;
+        synchronized (instance.lock) {
+            return instance.activeId != null;
+        }
+    }
 
     public DragBridge(Context context) {
         this.context = context;
         directory = new File(context.getCacheDir(), "droidloom-drag");
+        sInstance = this;
         receiverThread = new HandlerThread("droidloom-drag-events");
         receiverThread.start();
         receiverHandler = new Handler(receiverThread.getLooper());
@@ -117,6 +127,7 @@ public final class DragBridge implements AutoCloseable {
     }
 
     public void close() {
+        if (sInstance == this) sInstance = null;
         stopped = true;
         if (receiver != null) try { context.unregisterReceiver(receiver); } catch (Exception ignored) { }
         HostChannel client = socket;

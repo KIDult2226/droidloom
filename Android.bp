@@ -79,7 +79,7 @@ android_app {
     srcs: ["android/framework/droidloom-systemui/src/**/*.java",
         "android/framework/host-channels/src/**/*.java",
         "android/framework/cpu-placement/src/com/android/droidloom/runtime/CpuPlacement.java"],
-    resource_dirs: [],
+    resource_dirs: ["android/framework/droidloom-systemui/res"],
     platform_apis: true,
     system_ext_specific: true,
     privileged: true,

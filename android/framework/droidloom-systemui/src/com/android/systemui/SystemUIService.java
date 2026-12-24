@@ -38,6 +38,7 @@ public class SystemUIService extends Service {
         clipboard.start();
         drag = new com.android.systemui.clipboard.DragBridge(this);
         drag.start();
+        com.android.systemui.drag.SuperDragService.ensureEnabled(this);
         notifications = new com.android.systemui.notifications.NotificationBridge(this);
         notifications.start();
         media = new com.android.systemui.media.MediaBridge(this);

@@ -16,6 +16,8 @@
     <uses-permission android:name="android.permission.QUERY_AUDIO_STATE" />
     <uses-permission android:name="android.permission.MEDIA_CONTENT_CONTROL" />
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+    <uses-permission android:name="android.permission.MONITOR_INPUT" />
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
     <application android:label="Droidloom SystemUI" android:persistent="true"
         android:allowBackup="false" android:allowClearUserData="false"
         android:hardwareAccelerated="false" android:directBootAware="true"
@@ -23,6 +25,19 @@
         <provider android:name=".clipboard.ClipboardProvider"
             android:authorities="com.android.systemui.droidloom.clipboard"
             android:exported="false" android:grantUriPermissions="true" />
+        <provider android:name=".drag.SuperDragProvider"
+            android:authorities="com.android.systemui.droidloom.superdrag"
+            android:exported="false" android:grantUriPermissions="true" />
+        <service android:name=".drag.SuperDragService"
+            android:exported="true"
+            android:label="@string/super_drag_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data android:name="android.accessibilityservice"
+                android:resource="@xml/super_drag_service" />
+        </service>
         <service android:name=".SystemUIService" android:exported="true"
             android:permission="android.permission.STATUS_BAR_SERVICE" />
         <service android:name=".SystemUISecondaryUserService" android:exported="true"
