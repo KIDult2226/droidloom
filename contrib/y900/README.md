@@ -99,6 +99,13 @@ The resulting SurfaceFlinger restarts caused framework restarts, app exits/freez
   at offset `0x3cd670` (`bl injectInputEventToApplication@plt` → `bl injectInputEvent`)
   so host input uses display hit-testing and reaches both TaskFragment windows;
   original/patched SHA-256 `c01c0ad9…` → `3b51b58b…`.
+- **`DroidloomInput` stderr-lock crash fix**: rebuilt
+  `libinputflinger.so` (release `y900-inputflinger-20261224`, SHA-256
+  `90c827c5…`) replaces window-policy `eprintln!` with a raw `libc::write(2)`
+  logger, avoiding a `RefCell already borrowed` abort when `libinputflinger.so`
+  and `libinput.so` interpose duplicate Rust std stderr symbols; it keeps the
+  WeChat split touch patch and is installed through a `cell.json` override.
+  See [`inputflinger/README.md`](inputflinger/README.md).
 - **Draggable divider**: `cell.json` override of `/system_ext/framework/androidx.window.extensions.jar`
   with a smali-patched jar (SHA-256 `312db5ea…`): draggable divider defaults, interactive-divider
   gate bypassed, 24dp touch strip + 4dp centered handle, and decor surface owner moved to the
