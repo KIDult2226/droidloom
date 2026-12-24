@@ -136,8 +136,10 @@ non-killing protocol stub. To cover real host memory pressure without imposing
 - Samples every 5 s: `/proc/pressure/memory` (`some`/`full`), `MemAvailable`,
   DroidLoom cgroup `memory.current` (`/sys/fs/cgroup/system.slice/droidloomd.service/supervisor`).
 - Requires sustained pressure (default 2 samples) and DroidLoom holding at
-  least 1024 MiB. Default trigger: `MemAvailable < 1536 MiB` with PSI
-  `some.avg10 >= 10` or `full.avg10 >= 3`, or severe `MemAvailable < 512 MiB`.
+  least the computed `min_group_mb`. Defaults scale with `MemTotal` (so
+  12+256 units do not use the 16GB reference thresholds): available trigger
+  `11%` clamped 768..1536 MiB, severe `4%` clamped 256..512 MiB, min group
+  `8%` clamped 512..1024 MiB; explicit `DROIDLOOM_MP_*` overrides still win.
 - Action: `nsenter --target <host system_server pid> ... /system/bin/am kill-all`
   (Android ActivityManager's safe cached/background process kill; foreground
   games/visible apps are not cached processes and are preserved). 30 s cooldown
