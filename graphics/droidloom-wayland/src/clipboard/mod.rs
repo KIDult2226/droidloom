@@ -323,6 +323,9 @@ impl Clipboard {
     pub fn take_super_clip(&mut self, token: &str, id: String) -> Option<wire::Clip> {
         self.super_candidates.remove(token)?.into_clip(id)
     }
+    pub fn discard_super_candidate(&mut self, token: &str) {
+        self.super_candidates.remove(token);
+    }
     pub fn seat(&mut self, seat: &wl_seat::WlSeat, qh: &QueueHandle<App>) {
         self.backend.seat(seat, qh);
     }

@@ -137,18 +137,21 @@ const OLDER_DENIAL_PHONE_INSETS: (u32, u32) = (48, 24);
 /// How long a task keeps its composition targets after `SurfaceFlinger` last
 /// composed it: the time `SurfaceFlinger` keeps its `RenderEngine` after a draw.
 const IDLE_TARGETS: Duration = Duration::from_secs(10);
-/// Wait briefly after touch-down before asking Android for its window
+/// Wait briefly after touch/pointer-down before asking Android for its window
 /// screenshot; ordinary taps release first, while long-press menus have not
 /// appeared yet.
 const SUPER_CAPTURE_DELAY: Duration = Duration::from_millis(100);
-/// A held gesture becomes a drag only after this long, matching the long-press
-/// menus applications show.
-const SUPER_LONG_PRESS: Duration = Duration::from_millis(430);
-/// Cancel the application's own long-press handling just before Android's
-/// default long-press timeout so its context menu never opens under the drag.
-const SUPER_APP_CANCEL_DELAY: Duration = Duration::from_millis(330);
-/// Touch movement in fixed 16.16 surface pixels that cancels a tap or starts
-/// the drag once the long-press delay elapsed.
+/// Keep touch drag activation distinct from an ordinary tap and the app's own
+/// long-press menu.  Once the threshold is reached the original touch/pointer
+/// is cancelled only when a drag actually starts, so normal long-press menus
+/// keep working before then.
+const SUPER_TOUCH_LONG_PRESS: Duration = Duration::from_millis(1000);
+const SUPER_MOUSE_LONG_PRESS: Duration = Duration::from_millis(500);
+/// How long to wait for the screenshot OCR/crop helper after the long-press
+/// threshold before abandoning the gesture without touching the application.
+const SUPER_ANALYSIS_GRACE: Duration = Duration::from_secs(3);
+/// Touch/mouse movement in fixed 16.16 surface pixels that cancels a pending
+/// long press before it activates the drag.
 const SUPER_SLOP_FIXED: f64 = 14.0 * 65536.0;
 const LEFT_BUTTON: u32 = 0x110;
 const FRACTIONAL_SCALE_DENOMINATOR: u32 = 120;
@@ -439,16 +442,30 @@ struct Contact {
     position_fixed: (i32, i32),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SuperInput {
+    Touch(i32),
+    Mouse,
+}
+
+impl SuperInput {
+    fn long_press(self) -> Duration {
+        match self {
+            Self::Touch(_) => SUPER_TOUCH_LONG_PRESS,
+            Self::Mouse => SUPER_MOUSE_LONG_PRESS,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct SuperGesture {
     token: String,
-    touch_id: i32,
+    input: SuperInput,
     object: TaskObjectId,
     android_task: u64,
     down_fixed: (i32, i32),
     down_at: Instant,
     capture_requested: bool,
-    app_cancelled: bool,
 }
 
 impl Contact {
@@ -2669,8 +2686,14 @@ impl App {
         self.touch_contacts.clear();
     }
 
+    fn clear_super_gesture(&mut self) {
+        if let Some(gesture) = self.super_gesture.take() {
+            self.clipboard.discard_super_candidate(&gesture.token);
+        }
+    }
+
     fn clear_contacts(&mut self) {
-        self.super_gesture = None;
+        self.clear_super_gesture();
         clear_contact_state(
             &mut self.pointer_contact,
             &mut self.touch_contacts,
@@ -2679,7 +2702,7 @@ impl App {
     }
 
     fn retire_contacts(&mut self, object: Option<TaskObjectId>) {
-        self.super_gesture = None;
+        self.clear_super_gesture();
         if let Some(object) = object {
             let route = self.tasks.get(&object).and_then(|task| task.input_route);
             if let Some(route) = route {
@@ -2746,7 +2769,7 @@ impl App {
 
     fn begin_super_gesture(
         &mut self,
-        touch_id: i32,
+        input: SuperInput,
         object: TaskObjectId,
         down_fixed: (i32, i32),
     ) {
@@ -2766,53 +2789,21 @@ impl App {
         let token = format!("{}-{}", std::process::id(), self.super_token_seq);
         self.super_gesture = Some(SuperGesture {
             token,
-            touch_id,
+            input,
             object,
             android_task,
             down_fixed,
             down_at: Instant::now(),
             capture_requested: false,
-            app_cancelled: false,
         });
     }
 
-    /// Stop the Android app's own long-press handling as soon as the drag
-    /// threshold elapses, without waiting for the screenshot/analysis result.
-    /// The Wayland touch stays active so the presenter can still start a drag.
-    fn cancel_super_gesture_app(&mut self, gesture: &SuperGesture) {
-        if !self.touch_contacts.contains_key(&gesture.touch_id) {
-            return;
-        }
-        if self
-            .endpoint
-            .as_ref()
-            .is_some_and(DenialEndpoint::direct_input)
-        {
-            let Some(route) = self.tasks.get(&gesture.object).and_then(|task| task.input_route)
-            else {
-                return;
-            };
-            match monotonic_timestamp_nanos() {
-                Ok(timestamp) => {
-                    if let Err(error) = self.direct_input.retire_route(route, timestamp) {
-                        eprintln!("Droidloom input retirement: {error}");
-                    }
-                }
-                Err(error) => {
-                    eprintln!("Droidloom input retirement: {error}");
-                    self.direct_input.disconnect();
-                }
-            }
-        } else if self.endpoint.is_some() {
-            if let Some(contact) = self.touch_contacts.get(&gesture.touch_id).copied()
-                && let Ok(timestamp) = self.synthesized_time()
-            {
-                let result =
-                    self.send_input(contact.object, contact.event(TouchAction::Cancel), timestamp);
-                if let Err(error) = result {
-                    eprintln!("Droidloom input retirement: {error}");
-                }
-            }
+    fn super_contact_present(&self, gesture: &SuperGesture) -> bool {
+        match gesture.input {
+            SuperInput::Touch(id) => self.touch_contacts.contains_key(&id),
+            SuperInput::Mouse => self
+                .pointer_contact
+                .is_some_and(|contact| contact.object == gesture.object),
         }
     }
 
@@ -2836,15 +2827,11 @@ impl App {
         if !gesture.capture_requested {
             return Some(gesture.down_at + SUPER_CAPTURE_DELAY);
         }
-        let cancel_deadline = gesture.down_at + SUPER_APP_CANCEL_DELAY;
-        if !gesture.app_cancelled && now < cancel_deadline {
-            return Some(cancel_deadline);
-        }
-        let press_deadline = gesture.down_at + SUPER_LONG_PRESS;
+        let press_deadline = gesture.down_at + gesture.input.long_press();
         if now < press_deadline {
             return Some(press_deadline);
         }
-        let wait_limit = gesture.down_at + Duration::from_secs(4);
+        let wait_limit = press_deadline + SUPER_ANALYSIS_GRACE;
         (now < wait_limit).then(|| (now + Duration::from_millis(40)).min(wait_limit))
     }
 
@@ -2858,7 +2845,7 @@ impl App {
             let Some((nx, ny)) =
                 self.normalized_super_position(gesture.object, gesture.down_fixed)
             else {
-                self.super_gesture = None;
+                self.clear_super_gesture();
                 return;
             };
             if self
@@ -2871,7 +2858,7 @@ impl App {
                     current.capture_requested = true;
                 }
             } else {
-                self.super_gesture = None;
+                self.clear_super_gesture();
                 return;
             }
         }
@@ -2883,36 +2870,22 @@ impl App {
             return;
         };
         let now = Instant::now();
-        let elapsed = now.duration_since(gesture.down_at);
-        if elapsed >= SUPER_APP_CANCEL_DELAY && !gesture.app_cancelled {
-            self.cancel_super_gesture_app(&gesture);
-            if let Some(current) = self.super_gesture.as_mut()
-                && current.token == gesture.token
-            {
-                current.app_cancelled = true;
-            }
-        }
-        if elapsed < SUPER_LONG_PRESS {
+        let press_deadline = gesture.down_at + gesture.input.long_press();
+        if now < press_deadline {
             return;
         }
-        if elapsed > Duration::from_secs(4)
-            || !self.touch_contacts.contains_key(&gesture.touch_id)
+        if now > press_deadline + SUPER_ANALYSIS_GRACE
+            || !self.super_contact_present(&gesture)
         {
-            self.super_gesture = None;
+            self.clear_super_gesture();
             return;
         }
         let Some(clip) = self
             .clipboard
             .take_super_clip(&gesture.token, format!("super-drag-{}", gesture.token))
         else {
-            if !gesture.app_cancelled {
-                self.cancel_super_gesture_app(&gesture);
-                if let Some(current) = self.super_gesture.as_mut()
-                    && current.token == gesture.token
-                {
-                    current.app_cancelled = true;
-                }
-            }
+            // Keep the original app gesture untouched while the screenshot
+            // analyzer is still working; retry until the analysis grace ends.
             return;
         };
         let Some(surface) = self
@@ -2937,29 +2910,40 @@ impl App {
         self.super_gesture = None;
         eprintln!("Droidloom super drag: started={started} token={}", gesture.token);
         if started {
+            // Only now take the gesture away from Android, so an ordinary
+            // long-press menu remains usable until the drag really starts.
             self.retire_contacts(Some(gesture.object));
         }
     }
 
     fn note_super_motion(
         &mut self,
-        touch_id: i32,
+        input: SuperInput,
         object: TaskObjectId,
         fixed: (i32, i32),
     ) {
-        let Some(gesture) = self.super_gesture.as_mut() else {
-            return;
+        let token = {
+            let Some(gesture) = self.super_gesture.as_ref() else {
+                return;
+            };
+            if gesture.input != input || gesture.object != object {
+                return;
+            }
+            let dx = f64::from(fixed.0 - gesture.down_fixed.0);
+            let dy = f64::from(fixed.1 - gesture.down_fixed.1);
+            if (dx * dx + dy * dy).sqrt() <= SUPER_SLOP_FIXED {
+                return;
+            }
+            if Instant::now().duration_since(gesture.down_at) < gesture.input.long_press() {
+                // An ordinary scroll, swipe or mouse drag before the long-press
+                // threshold.
+                Some(gesture.token.clone())
+            } else {
+                None
+            }
         };
-        if gesture.touch_id != touch_id || gesture.object != object {
-            return;
-        }
-        let dx = f64::from(fixed.0 - gesture.down_fixed.0);
-        let dy = f64::from(fixed.1 - gesture.down_fixed.1);
-        if (dx * dx + dy * dy).sqrt() <= SUPER_SLOP_FIXED {
-            return;
-        }
-        if Instant::now().duration_since(gesture.down_at) < SUPER_LONG_PRESS {
-            // An ordinary scroll or swipe before the long-press threshold.
+        if let Some(token) = token {
+            self.clipboard.discard_super_candidate(&token);
             self.super_gesture = None;
         }
     }
@@ -4482,6 +4466,13 @@ impl PointerHandler for App {
                         Ok(true) => {
                             self.clipboard.drag_serial(serial);
                             self.pointer_contact = Some(contact);
+                            if self.touch_contacts.is_empty() {
+                                self.begin_super_gesture(
+                                    SuperInput::Mouse,
+                                    object,
+                                    contact.position_fixed,
+                                );
+                            }
                         }
                         Ok(false) => {}
                     }
@@ -4494,6 +4485,23 @@ impl PointerHandler for App {
                     if object == Some(contact.object) {
                         contact.position_fixed =
                             self.fixed_position(contact.object, event.position);
+                        self.note_super_motion(
+                            SuperInput::Mouse,
+                            contact.object,
+                            contact.position_fixed,
+                        );
+                        self.maybe_start_superdrag(qh);
+                        if self.pointer_contact.is_none() {
+                            continue;
+                        }
+                    } else if self.super_gesture.as_ref().is_some_and(|gesture| {
+                        gesture.input == SuperInput::Mouse
+                            && Instant::now().duration_since(gesture.down_at)
+                                < gesture.input.long_press()
+                    }) {
+                        // Moved off the pressed surface before the long-press
+                        // threshold: this is an ordinary mouse drag.
+                        self.clear_super_gesture();
                     }
                     let sent =
                         self.input_time(input_time::Device::Pointer, time)
@@ -4511,6 +4519,13 @@ impl PointerHandler for App {
                     }
                 }
                 PointerEventKind::Release { button, time, .. } if button == LEFT_BUTTON => {
+                    if self
+                        .super_gesture
+                        .as_ref()
+                        .is_some_and(|gesture| gesture.input == SuperInput::Mouse)
+                    {
+                        self.clear_super_gesture();
+                    }
                     let Some(mut contact) = self.pointer_contact.take() else {
                         continue;
                     };
@@ -4616,7 +4631,11 @@ impl TouchHandler for App {
                 self.touch_contacts.insert(id, contact);
                 self.clipboard.drag_serial(_serial);
                 if others == 0 {
-                    self.begin_super_gesture(id, object, contact.position_fixed);
+                    self.begin_super_gesture(
+                        SuperInput::Touch(id),
+                        object,
+                        contact.position_fixed,
+                    );
                 }
             }
             Ok(false) => {}
@@ -4638,9 +4657,9 @@ impl TouchHandler for App {
         if self
             .super_gesture
             .as_ref()
-            .is_some_and(|gesture| gesture.touch_id == id)
+            .is_some_and(|gesture| gesture.input == SuperInput::Touch(id))
         {
-            self.super_gesture = None;
+            self.clear_super_gesture();
         }
         if self.take_swallowed(id) {
             return;
@@ -4683,7 +4702,11 @@ impl TouchHandler for App {
             return;
         };
         contact.position_fixed = self.fixed_position(contact.object, position);
-        self.note_super_motion(id, contact.object, contact.position_fixed);
+        self.note_super_motion(
+            SuperInput::Touch(id),
+            contact.object,
+            contact.position_fixed,
+        );
         self.maybe_start_superdrag(qh);
         if !self.touch_contacts.contains_key(&id) {
             return;
@@ -5631,6 +5654,20 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn super_drag_thresholds_separate_touch_and_mouse_holds() {
+        assert_eq!(
+            SuperInput::Touch(3).long_press(),
+            Duration::from_millis(1000)
+        );
+        assert_eq!(
+            SuperInput::Mouse.long_press(),
+            Duration::from_millis(500)
+        );
+        assert_eq!(SUPER_CAPTURE_DELAY, Duration::from_millis(100));
+        assert_eq!(SUPER_ANALYSIS_GRACE, Duration::from_secs(3));
+    }
 
     #[test]
     fn an_output_scale_comes_from_its_logical_size() {
