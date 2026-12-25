@@ -23,7 +23,43 @@ public final class ClipboardProvider extends ContentProvider {
     }
     static Uri uri(String id, int index, String name) {
         return new Uri.Builder().scheme("content").authority(AUTHORITY)
-                .appendPath(id).appendPath(Integer.toString(index)).appendPath(name).build();
+                .appendPath(id).appendPath(Integer.toString(index))
+                .appendEncodedPath(encodePathSegment(name)).build();
+    }
+    /**
+     * Keep non-ASCII filename characters literal in the URI path segment.
+     * Android decodes percent-encoded segments correctly, but some paste
+     * consumers (WeChat) copy the encoded path text into the attachment name;
+     * literal UTF-8 keeps both decoded and string-based consumers readable.
+     * Encode only ASCII characters that are unsafe inside a path segment.
+     */
+    static String encodePathSegment(String value) {
+        if (value == null || value.isEmpty()) return "";
+        StringBuilder out = new StringBuilder(value.length());
+        for (int i = 0; i < value.length(); ) {
+            int cp = value.codePointAt(i);
+            if (cp >= 0x80) {
+                out.appendCodePoint(cp);
+            } else if (isPathSegmentChar(cp)) {
+                out.append((char) cp);
+            } else {
+                byte[] bytes = new String(Character.toChars(cp))
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                for (byte b : bytes) {
+                    int v = b & 0xff;
+                    out.append('%');
+                    out.append(Character.toUpperCase(Character.forDigit((v >> 4) & 0xf, 16)));
+                    out.append(Character.toUpperCase(Character.forDigit(v & 0xf, 16)));
+                }
+            }
+            i += Character.charCount(cp);
+        }
+        return out.toString();
+    }
+    private static boolean isPathSegmentChar(int c) {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+                || (c >= '0' && c <= '9')
+                || "-._~!$&'()*+,;=:@".indexOf(c) >= 0;
     }
     static boolean wasOpened(String id) { return id != null && id.equals(openedId); }
     private static synchronized Entry entry(Uri uri) throws FileNotFoundException {
