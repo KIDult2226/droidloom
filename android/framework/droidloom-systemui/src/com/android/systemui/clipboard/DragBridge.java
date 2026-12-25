@@ -538,7 +538,10 @@ public final class DragBridge implements AutoCloseable {
                 desc.getJSONArray("blobs").put(new JSONObject().put("name", name)
                         .put("mime", mime).put("size", count));
             }
-            if (text.length() > 0) desc.put("text", text.toString());
+            if (text.length() > 0) {
+                desc.put("text", ClipboardBridge.normalizeFileText(
+                        text.toString(), !result.files.isEmpty()));
+            }
             if (html != null) desc.put("html", html);
             validate(desc);
             String preview = makePreview(text.toString(), result);

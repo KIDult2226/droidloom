@@ -16,6 +16,9 @@ import android.provider.OpenableColumns;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.*;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.ArrayDeque;
@@ -187,7 +190,7 @@ public final class ClipboardBridge implements AutoCloseable {
                     total+=count;
                     desc.getJSONArray("blobs").put(new JSONObject().put("name",name).put("mime",mime).put("size",count));
                 }
-                if(text.length()>0||clip.getItemCount()>0&&clip.getItemAt(0).getText()!=null)desc.put("text",text.toString());
+                if(text.length()>0||clip.getItemCount()>0&&clip.getItemAt(0).getText()!=null)desc.put("text",normalizeFileText(text.toString(),!result.files.isEmpty()));
                 if(html!=null)desc.put("html",html);
             }
             validate(desc);return result;
@@ -233,6 +236,7 @@ public final class ClipboardBridge implements AutoCloseable {
             String html=data.description.isNull("html")?null:data.description.getString("html");
             if(html!=null && text==null)text=android.text.Html.fromHtml(html,android.text.Html.FROM_HTML_MODE_LEGACY).toString();
             JSONArray blobs=data.description.getJSONArray("blobs");
+            text=normalizeFileText(text,blobs.length()>0);
             long dragTask=data.description.optLong("drag_task",0);
             ClipData dragClip=null;
             if(text==null&&html==null&&blobs.length()==0){imported="clear";lastObserved=null;clipboard.clearPrimaryClip();ClipboardProvider.replace(null);data.close();}
@@ -310,4 +314,82 @@ public final class ClipboardBridge implements AutoCloseable {
         }
     }
     private static String safeName(String name){String clean=name.replaceAll("[\\p{Cntrl}/\\\\]","");if(clean.isEmpty())return "clipboard.bin";while(clean.getBytes(StandardCharsets.UTF_8).length>255)clean=clean.substring(0,clean.length()-1);return clean;}
+    /**
+     * File clips cross Wayland and Android with URI-escaped paths. Text fields
+     * may therefore arrive as file:// URIs or percent-escaped absolute paths
+     * even though the UI needs the raw UTF-8 path/filename (pasting a
+     * percent-escaped name into WeChat shows mojibake). Decode only path-like
+     * lines and leave ordinary text untouched.
+     */
+    static String normalizeFileText(String text,boolean hasFiles){
+        if(text==null||text.isEmpty())return text;
+        String[] lines=text.split("\n",-1);
+        StringBuilder out=new StringBuilder(text.length());
+        boolean changed=false;
+        for(int i=0;i<lines.length;i++){
+            if(i>0)out.append('\n');
+            String line=lines[i],normalized=normalizeFileLine(line,hasFiles);
+            if(!normalized.equals(line))changed=true;
+            out.append(normalized);
+        }
+        return changed?out.toString():text;
+    }
+    private static String normalizeFileLine(String line,boolean hasFiles){
+        if(line.startsWith("file://")){
+            String rest=line.substring("file://".length());
+            if(rest.startsWith("localhost/"))rest=rest.substring("localhost".length());
+            if(rest.startsWith("/")){
+                int end=rest.length();
+                int query=rest.indexOf('?');if(query>=0&&query<end)end=query;
+                int fragment=rest.indexOf('#');if(fragment>=0&&fragment<end)end=fragment;
+                rest=rest.substring(0,end);
+                String decoded=percentDecodeUtf8(rest);
+                if(decoded!=null)return decoded;
+                return hasFiles?rest:line;
+            }
+            return line;
+        }
+        if(line.startsWith("/")){
+            String decoded=percentDecodeUtf8(line);
+            return decoded!=null?decoded:line;
+        }
+        if(hasFiles&&line.indexOf('%')>=0&&line.indexOf('/')<0){
+            String decoded=percentDecodeUtf8(line);
+            if(decoded!=null&&!decoded.equals(line))return decoded;
+        }
+        return line;
+    }
+    private static String percentDecodeUtf8(String value){
+        if(value.indexOf('%')<0)return value;
+        ByteArrayOutputStream bytes=new ByteArrayOutputStream(value.length());
+        for(int i=0;i<value.length();){
+            char c=value.charAt(i);
+            if(c=='%'&&i+2<value.length()){
+                int hi=hex(value.charAt(i+1)),lo=hex(value.charAt(i+2));
+                if(hi>=0&&lo>=0){
+                    bytes.write((hi<<4)|lo);
+                    i+=3;
+                    continue;
+                }
+            }
+            int cp=value.codePointAt(i);
+            byte[] encoded=new String(Character.toChars(cp)).getBytes(StandardCharsets.UTF_8);
+            bytes.write(encoded,0,encoded.length);
+            i+=Character.charCount(cp);
+        }
+        try{
+            return StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(bytes.toByteArray())).toString();
+        }catch(CharacterCodingException error){
+            return null;
+        }
+    }
+    private static int hex(char c){
+        if(c>='0'&&c<='9')return c-'0';
+        if(c>='a'&&c<='f')return c-'a'+10;
+        if(c>='A'&&c<='F')return c-'A'+10;
+        return -1;
+    }
 }
