@@ -253,25 +253,46 @@ public final class DragBridge implements AutoCloseable {
     }
 
     public void sendSuperShot(String token, String metadata, File file) {
+        sendSuperShot(token, metadata, file, null, null, null);
+    }
+
+    public void sendSuperShot(String token, String metadata, File file, File exactFile,
+            String exactName, String exactMime) {
+        boolean hasExact = exactFile != null;
+        if (hasExact && (exactName == null || exactName.isEmpty() || exactMime == null
+                || exactMime.isEmpty() || !exactFile.isFile() || exactFile.length() <= 0)) {
+            try { exactFile.delete(); } catch (Throwable ignored) { }
+            exactFile = null;
+            hasExact = false;
+        }
         if (token == null || token.isEmpty() || file == null || !file.isFile()
                 || file.length() <= 0) {
             if (file != null) file.delete();
+            if (exactFile != null) exactFile.delete();
             return;
         }
         try {
             String id = "super-shot-" + token;
+            JSONArray blobs = new JSONArray().put(new JSONObject()
+                    .put("name", "window.png")
+                    .put("mime", "image/png")
+                    .put("size", file.length()));
+            if (hasExact) {
+                blobs.put(new JSONObject()
+                        .put("name", exactName)
+                        .put("mime", exactMime)
+                        .put("size", exactFile.length()));
+            }
             JSONObject desc = new JSONObject()
                     .put("id", id)
                     .put("base", 0)
                     .put("text", metadata)
                     .put("html", JSONObject.NULL)
-                    .put("blobs", new JSONArray().put(new JSONObject()
-                            .put("name", "window.png")
-                            .put("mime", "image/png")
-                            .put("size", file.length())));
+                    .put("blobs", blobs);
             validate(desc);
             ClipboardBridge.Stored data = new ClipboardBridge.Stored(desc);
             data.files.add(file);
+            if (hasExact) data.files.add(exactFile);
             if (socket == null) {
                 data.close();
                 Log.w(TAG, "super screenshot dropped: no host connection id=" + id);
@@ -280,7 +301,49 @@ public final class DragBridge implements AutoCloseable {
             queue.put(new ClipJob(id, data));
         } catch (Throwable error) {
             try { file.delete(); } catch (Throwable ignored) { }
+            if (exactFile != null) {
+                try { exactFile.delete(); } catch (Throwable ignored) { }
+            }
             Log.w(TAG, "super screenshot send failed: " + error);
+        }
+    }
+
+    /** Base64 PNG preview (max 180px) for a drag payload image, or null. */
+    public static String makePreview(File file) {
+        if (file == null || !file.isFile()) return null;
+        Bitmap bitmap = null;
+        try {
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(file.getAbsolutePath(), bounds);
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+            int sample = 1;
+            while (bounds.outWidth / sample > 180 || bounds.outHeight / sample > 180) {
+                sample *= 2;
+            }
+            BitmapFactory.Options options = new BitmapFactory.Options();
+            options.inSampleSize = sample;
+            options.inPreferredConfig = Bitmap.Config.ARGB_8888;
+            bitmap = BitmapFactory.decodeFile(file.getAbsolutePath(), options);
+            if (bitmap == null) return null;
+            int max = Math.max(bitmap.getWidth(), bitmap.getHeight());
+            if (max > 180) {
+                float scale = 180f / max;
+                int width = Math.max(1, Math.round(bitmap.getWidth() * scale));
+                int height = Math.max(1, Math.round(bitmap.getHeight() * scale));
+                Bitmap scaled = Bitmap.createScaledBitmap(bitmap, width, height, true);
+                bitmap.recycle();
+                bitmap = scaled;
+            }
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) return null;
+            byte[] bytes = out.toByteArray();
+            if (bytes.length > MAX_PREVIEW / 2) return null;
+            return Base64.encodeToString(bytes, Base64.NO_WRAP);
+        } catch (Throwable error) {
+            return null;
+        } finally {
+            if (bitmap != null) bitmap.recycle();
         }
     }
 
