@@ -1125,7 +1125,7 @@ impl Clipboard {
                         && clip.description.id.starts_with("super-shot-") =>
                 {
                     let token = clip.description.id["super-shot-".len()..].to_string();
-                    if token.is_empty() || clip.files.len() != 1 {
+                    if token.is_empty() || clip.files.is_empty() || clip.files.len() > 2 {
                         continue;
                     }
                     let metadata = clip.description.text.clone().unwrap_or_default();
@@ -1141,9 +1141,17 @@ impl Clipboard {
                         .and_then(|value| value.as_f64())
                         .unwrap_or(0.5);
                     let hint = parsed.as_ref().and_then(|value| {
-                        let kind = value.get("hint").and_then(|item| item.as_str())?;
+                        let kind = value
+                            .get("hint")
+                            .and_then(|item| item.as_str())
+                            .unwrap_or("")
+                            .to_string();
                         let text = value
                             .get("hintText")
+                            .and_then(|item| item.as_str())
+                            .map(str::to_owned);
+                        let exact_text = value
+                            .get("exactText")
                             .and_then(|item| item.as_str())
                             .map(str::to_owned);
                         let bounds = value.get("hintBounds").and_then(|item| item.as_array()).and_then(
@@ -1156,12 +1164,54 @@ impl Clipboard {
                                     .then(|| (values[0], values[1], values[2], values[3]))
                             },
                         );
+                        if kind.is_empty() && exact_text.is_none() {
+                            return None;
+                        }
                         Some(superdrag::Hint {
-                            kind: kind.to_string(),
+                            kind,
                             text,
+                            exact_text,
                             bounds,
                         })
                     });
+                    let exact_image = parsed.as_ref().is_some_and(|value| {
+                        value.get("exactImage").and_then(|item| item.as_bool()).unwrap_or(false)
+                    });
+                    let mut exact_payload = None;
+                    if exact_image && clip.files.len() >= 2 {
+                        let name = parsed
+                            .as_ref()
+                            .and_then(|value| value.get("exactName"))
+                            .and_then(|item| item.as_str())
+                            .unwrap_or("super-image.png")
+                            .to_owned();
+                        let mime = parsed
+                            .as_ref()
+                            .and_then(|value| value.get("exactMime"))
+                            .and_then(|item| item.as_str())
+                            .unwrap_or("image/png")
+                            .to_owned();
+                        let preview = parsed
+                            .as_ref()
+                            .and_then(|value| value.get("exactPreview"))
+                            .and_then(|item| item.as_str())
+                            .map(str::to_owned);
+                        if let Some(payload) = superdrag::exact_image(
+                            clip.files[1].clone(),
+                            name,
+                            mime,
+                            preview,
+                        ) {
+                            exact_payload = Some(payload);
+                        } else {
+                            eprintln!("Droidloom super drag: exact image invalid, using screenshot");
+                        }
+                    }
+                    if let Some(payload) = exact_payload {
+                        let events = self.events.clone();
+                        events.send(Event::SuperAnalyzed(token, Ok(payload)));
+                        continue;
+                    }
                     let screenshot = clip.files[0].clone();
                     let directory = self.directory.path().to_path_buf();
                     let events = self.events.clone();

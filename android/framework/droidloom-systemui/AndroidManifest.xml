@@ -28,6 +28,9 @@
         <provider android:name=".drag.SuperDragProvider"
             android:authorities="com.android.systemui.droidloom.superdrag"
             android:exported="false" android:grantUriPermissions="true" />
+        <provider android:name=".drag.SuperDragCallbackProvider"
+            android:authorities="com.android.systemui.droidloom.superdragcallback"
+            android:exported="true" />
         <service android:name=".drag.SuperDragService"
             android:exported="true"
             android:label="@string/super_drag_label"

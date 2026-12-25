@@ -55,6 +55,7 @@ pub const TARGETS: &[&str] = &[
 ];
 pub const AUDIO_TARGETS: &[&str] = &["com.android.hardware.audio.droidloom", "libaudiobase"];
 pub const TASK_BACKEND_TARGETS: &[&str] = &[
+    "framework-minus-apex",
     "services",
     "libinputflinger",
     "surfaceflinger",
@@ -531,6 +532,10 @@ const PATCHES: &[(&str, &str)] = &[
     (
         "frameworks/base",
         "android/framework/0015-droidloom-drag-bridge.patch",
+    ),
+    (
+        "frameworks/base",
+        "android/framework/0016-droidloom-superdrag-capture.patch",
     ),
 ];
 #[derive(Serialize, Deserialize)]
@@ -1213,6 +1218,7 @@ pub fn build_targets(
                     format!("vendor/lib64/{name}.dylib.so")
                 }
                 name => match name {
+                    "framework-minus-apex" => "system/framework/framework.jar",
                     "services" => "system/framework/services.jar",
                     "libinputflinger" => "system/lib64/libinputflinger.so",
                     "surfaceflinger" => "system/bin/surfaceflinger",
@@ -1267,6 +1273,9 @@ fn framework_output(name: &str, product: &str) -> Option<PathBuf> {
                 "soong/.intermediates/vendor/droidloom/{name}/android_vendor_{arch}_dylib/{name}.dylib.so"
             )))
         }
+        "framework-minus-apex" => Some(PathBuf::from(
+            "soong/.intermediates/frameworks/base/framework-minus-apex/android_common/aligned/framework.jar",
+        )),
         "services" => Some(PathBuf::from(
             "soong/.intermediates/frameworks/base/services/services/android_common/aligned/services.jar",
         )),

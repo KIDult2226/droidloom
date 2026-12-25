@@ -33,6 +33,7 @@ pub(super) enum Payload {
 pub(super) struct Hint {
     pub kind: String,
     pub text: Option<String>,
+    pub exact_text: Option<String>,
     pub bounds: Option<(f64, f64, f64, f64)>,
 }
 
@@ -136,6 +137,32 @@ fn helper_path() -> Option<PathBuf> {
     candidates.into_iter().find(|path| path.is_file())
 }
 
+pub(super) fn exact_image(
+    file: Arc<tempfile::NamedTempFile>,
+    name: String,
+    mime: String,
+    preview: Option<String>,
+) -> Option<Payload> {
+    let size = fs::metadata(file.path()).ok()?.len();
+    if size == 0
+        || size > wire::MAX_BYTES
+        || name.is_empty()
+        || name.len() > 255
+        || name.chars().any(char::is_control)
+        || mime.len() > 128
+        || !mime.starts_with("image/")
+        || mime.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(Payload::Image {
+        file,
+        name,
+        mime,
+        preview: valid_preview(preview),
+    })
+}
+
 pub(super) fn analyze(
     screenshot: &tempfile::NamedTempFile,
     nx: f64,
@@ -150,6 +177,8 @@ pub(super) fn analyze(
         .tempfile_in(directory)?;
     let output_path = output.path().to_path_buf();
     let hint_text = hint.as_ref().and_then(|hint| hint.text.clone());
+    let exact_text = hint.as_ref().and_then(|hint| hint.exact_text.clone());
+    let preferred_text = exact_text.clone().or_else(|| hint_text.clone());
     let mut command = Command::new("python3");
     command
         .arg(&helper)
@@ -176,7 +205,7 @@ pub(super) fn analyze(
             String::from_utf8_lossy(&result.stderr),
             String::from_utf8_lossy(&result.stdout)
         );
-        if let Some(text) = hint_text {
+        if let Some(text) = preferred_text {
             let text = text.trim().to_string();
             if !text.is_empty() && text.len() <= MAX_TEXT {
                 return Ok(Payload::Text { text, preview: None });
@@ -200,7 +229,7 @@ pub(super) fn analyze(
                 );
             }
             drop(output);
-            let text = hint_text
+            let text = preferred_text
                 .or(parsed.text)
                 .unwrap_or_default()
                 .trim()
@@ -229,6 +258,15 @@ pub(super) fn analyze(
             })
         }
         other => {
+            if let Some(text) = exact_text {
+                let text = text.trim().to_string();
+                if !text.is_empty() && text.len() <= MAX_TEXT {
+                    return Ok(Payload::Text {
+                        text,
+                        preview: valid_preview(parsed.preview_b64),
+                    });
+                }
+            }
             eprintln!(
                 "Droidloom super drag: helper found nothing kind={other} reason={:?} error={:?}",
                 parsed.reason, parsed.error

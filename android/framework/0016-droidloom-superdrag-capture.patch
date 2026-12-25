@@ -1,0 +1,430 @@
+diff --git a/core/java/android/view/View.java b/core/java/android/view/View.java
+--- a/core/java/android/view/View.java
++++ b/core/java/android/view/View.java
+@@ -16951,6 +16951,10 @@
+             stopNestedScroll();
+         }
+ 
++        if (actionMasked == MotionEvent.ACTION_DOWN) {
++            DroidloomSuperDrag.noteTouch(this);
++        }
++
+         if (onFilterTouchEventForSecurity(event)) {
+             result = performOnTouchCallback(event);
+         }
+diff --git a/core/java/android/view/DroidloomSuperDrag.java b/core/java/android/view/DroidloomSuperDrag.java
+new file mode 100644
+--- /dev/null
++++ b/core/java/android/view/DroidloomSuperDrag.java
+@@ -0,0 +1,411 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.view;
++
++import android.content.ContentResolver;
++import android.content.Context;
++import android.graphics.Bitmap;
++import android.graphics.Canvas;
++import android.graphics.Rect;
++import android.graphics.drawable.BitmapDrawable;
++import android.graphics.drawable.Drawable;
++import android.net.Uri;
++import android.os.Binder;
++import android.os.Bundle;
++import android.os.Parcel;
++import android.os.ParcelFileDescriptor;
++import android.os.RemoteException;
++import android.os.SystemClock;
++import android.os.SystemProperties;
++import android.text.InputType;
++import android.text.method.PasswordTransformationMethod;
++import android.util.Log;
++import android.widget.EditText;
++import android.widget.ImageView;
++import android.widget.TextView;
++import java.io.File;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.lang.ref.WeakReference;
++import java.lang.reflect.Method;
++import java.nio.charset.StandardCharsets;
++
++/**
++ * Records the View under a fresh touch and exposes its TextView text or ImageView
++ * drawable to Droidloom SystemUI's long-press drag helper.
++ *
++ * @hide
++ */
++public final class DroidloomSuperDrag {
++    private static final String TAG = "DroidloomSuperDrag";
++    private static final String AUTHORITY = "com.android.systemui.droidloom.superdragcallback";
++    private static final Uri REGISTER_URI = Uri.parse("content://" + AUTHORITY + "/register");
++    private static final int TRANSACTION_GET = 1;
++    private static final int KIND_NONE = 0;
++    private static final int KIND_TEXT = 1;
++    private static final int KIND_IMAGE = 2;
++    private static final int MAX_TEXT_BYTES = 512 * 1024;
++    private static final int MAX_IMAGE_SIDE = 4096;
++    private static final Object LOCK = new Object();
++
++    private static WeakReference<View> sView = new WeakReference<>(null);
++    private static Context sAppContext;
++    private static String sPackageName;
++    private static Binder sBinder;
++    private static boolean sRegistered;
++    private static boolean sChecked;
++    private static boolean sEnabled;
++    private static long sCandidateAt;
++    // A Parcel carries raw fds into the binder transaction after onTransact returns.
++    // Keep the owner alive until the transaction has been sent.
++    private static ParcelFileDescriptor sPendingFile;
++
++    private DroidloomSuperDrag() {}
++
++    private static boolean enabled() {
++        if (!sChecked) {
++            sEnabled = SystemProperties.getBoolean(
++                    "ro.vendor.droidloom.surfaceflinger_tasks", false);
++            sChecked = true;
++        }
++        return sEnabled;
++    }
++
++    /** Called from View.dispatchTouchEvent for the initial touch of a gesture. */
++    public static void noteTouch(View view) {
++        if (view == null || !enabled()) {
++            return;
++        }
++        try {
++            if (!isCandidate(view)) {
++                synchronized (LOCK) {
++                    long now = SystemClock.uptimeMillis();
++                    if (sCandidateAt == 0 || now - sCandidateAt > 50) {
++                        sView = new WeakReference<>(null);
++                        sCandidateAt = 0;
++                    }
++                }
++                return;
++            }
++            boolean registered;
++            Context app;
++            String packageName;
++            synchronized (LOCK) {
++                sView = new WeakReference<>(view);
++                sCandidateAt = SystemClock.uptimeMillis();
++                registered = sRegistered;
++                app = sAppContext;
++                packageName = sPackageName;
++            }
++            if (!registered) {
++                register(view);
++                return;
++            }
++            if (app != null && packageName != null) {
++                try {
++                    app.getContentResolver().call(REGISTER_URI, "touch", packageName, null);
++                } catch (Throwable ignored) {
++                }
++            }
++        } catch (Throwable error) {
++            Log.w(TAG, "noteTouch failed: " + error);
++        }
++    }
++
++    private static boolean isCandidate(View view) {
++        if (view instanceof TextView || view instanceof ImageView) {
++            return true;
++        }
++        String name = view.getClass().getName().toLowerCase(java.util.Locale.ROOT);
++        return name.contains("image") || name.contains("photo");
++    }
++
++    private static void register(View view) {
++        Context context = view.getContext();
++        if (context == null) {
++            return;
++        }
++        Context app = context.getApplicationContext();
++        if (app == null) {
++            return;
++        }
++        String packageName = app.getPackageName();
++        if (packageName == null || "android".equals(packageName)
++                || "com.android.systemui".equals(packageName)) {
++            return;
++        }
++        synchronized (LOCK) {
++            if (sRegistered) {
++                return;
++            }
++        }
++        Binder binder = new Callback();
++        Bundle extras = new Bundle();
++        extras.putBinder("callback", binder);
++        Bundle reply;
++        try {
++            reply = app.getContentResolver().call(
++                    REGISTER_URI, "register", packageName, extras);
++        } catch (Throwable error) {
++            Log.w(TAG, "callback registration failed: " + error);
++            return;
++        }
++        if (reply == null) {
++            return;
++        }
++        synchronized (LOCK) {
++            sAppContext = app;
++            sPackageName = packageName;
++            sBinder = binder;
++            sRegistered = true;
++        }
++    }
++
++    private static final class Callback extends Binder {
++        @Override protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
++                throws RemoteException {
++            if (code != TRANSACTION_GET) {
++                return super.onTransact(code, data, reply, flags);
++            }
++            int kind = KIND_NONE;
++            String text = null;
++            String name = null;
++            String mime = null;
++            int left = 0;
++            int top = 0;
++            int right = 0;
++            int bottom = 0;
++            ParcelFileDescriptor image = null;
++            boolean pending = false;
++            try {
++                View view;
++                Context context;
++                synchronized (LOCK) {
++                    view = sView.get();
++                    context = sAppContext;
++                }
++                if (view != null && context != null) {
++                    int[] bounds = new int[4];
++                    if (captureText(view, bounds)) {
++                        kind = KIND_TEXT;
++                        text = captureTextValue(view);
++                    } else {
++                        image = captureImage(view, context, bounds);
++                        if (image != null) {
++                            kind = KIND_IMAGE;
++                            name = "super-image.png";
++                            mime = "image/png";
++                        }
++                    }
++                    if (kind != KIND_NONE) {
++                        left = bounds[0];
++                        top = bounds[1];
++                        right = bounds[2];
++                        bottom = bounds[3];
++                    }
++                }
++            } catch (Throwable error) {
++                Log.w(TAG, "content capture failed: " + error);
++                if (image != null) {
++                    try { image.close(); } catch (Throwable ignored) { }
++                }
++                image = null;
++                kind = KIND_NONE;
++                text = null;
++                name = null;
++                mime = null;
++            }
++            reply.writeInt(kind);
++            reply.writeString(text);
++            reply.writeString(name);
++            reply.writeString(mime);
++            reply.writeInt(left);
++            reply.writeInt(top);
++            reply.writeInt(right);
++            reply.writeInt(bottom);
++            if (image != null) {
++                reply.writeInt(1);
++                reply.writeFileDescriptor(image.getFileDescriptor());
++                synchronized (LOCK) {
++                    sPendingFile = image;
++                    pending = true;
++                }
++            } else {
++                reply.writeInt(0);
++            }
++            if (image != null && !pending) {
++                try { image.close(); } catch (Throwable ignored) { }
++            }
++            return true;
++        }
++    }
++
++    private static boolean captureText(View view, int[] bounds) {
++        if (!(view instanceof TextView) || view instanceof EditText) {
++            return false;
++        }
++        TextView textView = (TextView) view;
++        if (textView.getEditableText() != null
++                || textView.getTransformationMethod() instanceof PasswordTransformationMethod) {
++            return false;
++        }
++        int type = textView.getInputType();
++        if ((type & InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_TEXT) {
++            int variation = type & InputType.TYPE_MASK_VARIATION;
++            if (variation == InputType.TYPE_TEXT_VARIATION_PASSWORD
++                    || variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
++                    || variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
++                    || variation == InputType.TYPE_TEXT_VARIATION_WEB_EDIT_TEXT) {
++                return false;
++            }
++        }
++        CharSequence value = textView.getText();
++        if (value == null) {
++            return false;
++        }
++        String text = value.toString();
++        if (text.isEmpty()
++                || text.getBytes(StandardCharsets.UTF_8).length > MAX_TEXT_BYTES) {
++            return false;
++        }
++        fillBounds(view, bounds);
++        return true;
++    }
++
++    private static String captureTextValue(View view) {
++        CharSequence value = ((TextView) view).getText();
++        return value == null ? null : value.toString();
++    }
++
++    private static ParcelFileDescriptor captureImage(View view, Context context, int[] bounds) {
++        Drawable drawable = null;
++        if (view instanceof ImageView) {
++            drawable = ((ImageView) view).getDrawable();
++        } else {
++            String name = view.getClass().getName().toLowerCase(java.util.Locale.ROOT);
++            if (name.contains("image") || name.contains("photo")) {
++                try {
++                    Method method = view.getClass().getMethod("getDrawable");
++                    Object result = method.invoke(view);
++                    if (result instanceof Drawable) {
++                        drawable = (Drawable) result;
++                    }
++                } catch (Throwable ignored) {
++                }
++            }
++        }
++        if (drawable == null) {
++            return null;
++        }
++        Bitmap bitmap = null;
++        boolean owned = false;
++        try {
++            if (drawable instanceof BitmapDrawable) {
++                Bitmap source = ((BitmapDrawable) drawable).getBitmap();
++                if (source == null || source.isRecycled()) {
++                    return null;
++                }
++                if (source.getConfig() == Bitmap.Config.HARDWARE) {
++                    bitmap = source.copy(Bitmap.Config.ARGB_8888, false);
++                    owned = true;
++                } else {
++                    bitmap = source;
++                }
++            } else {
++                int width = drawable.getIntrinsicWidth();
++                int height = drawable.getIntrinsicHeight();
++                if (width <= 0 || height <= 0) {
++                    width = view.getWidth();
++                    height = view.getHeight();
++                }
++                if (width <= 0 || height <= 0) {
++                    return null;
++                }
++                float scale = Math.min(1f, (float) MAX_IMAGE_SIDE / Math.max(width, height));
++                width = Math.max(1, Math.round(width * scale));
++                height = Math.max(1, Math.round(height * scale));
++                Bitmap created = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
++                if (created == null) {
++                    return null;
++                }
++                Canvas canvas = new Canvas(created);
++                Drawable copy = drawable;
++                Drawable.ConstantState state = drawable.getConstantState();
++                if (state != null) {
++                    copy = state.newDrawable().mutate();
++                }
++                copy.setBounds(0, 0, width, height);
++                copy.draw(canvas);
++                bitmap = created;
++                owned = true;
++            }
++            if (bitmap == null || bitmap.isRecycled() || bitmap.getWidth() <= 0
++                    || bitmap.getHeight() <= 0) {
++                return null;
++            }
++            fillBounds(view, bounds);
++            File directory = new File(context.getCacheDir(), "droidloom-superdrag");
++            if (!directory.isDirectory() && !directory.mkdirs()) {
++                return null;
++            }
++            File output = File.createTempFile("drag-", ".png", directory);
++            try {
++                try (FileOutputStream stream = new FileOutputStream(output)) {
++                    if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)) {
++                        throw new IOException("PNG encode failed");
++                    }
++                }
++                ParcelFileDescriptor descriptor = ParcelFileDescriptor.open(
++                        output, ParcelFileDescriptor.MODE_READ_ONLY);
++                output.delete();
++                return descriptor;
++            } catch (Throwable error) {
++                output.delete();
++                Log.w(TAG, "image encode failed: " + error);
++                return null;
++            }
++        } catch (Throwable error) {
++            Log.w(TAG, "image capture failed: " + error);
++            return null;
++        } finally {
++            if (owned && bitmap != null) {
++                bitmap.recycle();
++            }
++        }
++    }
++
++    private static void fillBounds(View view, int[] bounds) {
++        try {
++            Rect rect = new Rect();
++            if (view.getGlobalVisibleRect(rect)) {
++                bounds[0] = rect.left;
++                bounds[1] = rect.top;
++                bounds[2] = rect.right;
++                bounds[3] = rect.bottom;
++            } else {
++                int[] location = new int[2];
++                view.getLocationOnScreen(location);
++                bounds[0] = location[0];
++                bounds[1] = location[1];
++                bounds[2] = location[0] + view.getWidth();
++                bounds[3] = location[1] + view.getHeight();
++            }
++        } catch (Throwable ignored) {
++            bounds[0] = bounds[1] = bounds[2] = bounds[3] = 0;
++        }
++    }
++}
