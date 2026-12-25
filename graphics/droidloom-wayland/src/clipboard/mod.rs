@@ -22,7 +22,8 @@ use std::{
             net::{UnixDatagram, UnixListener, UnixStream},
         },
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -106,6 +107,7 @@ fn normalize_dnd_position(
 
 pub(crate) struct PendingDrag {
     pub source_task: u64,
+    pub source_object: Option<TaskObjectId>,
     pub clip: Clip,
     pub super_drag: bool,
 }
@@ -115,11 +117,88 @@ struct OutgoingDrag {
     clip: Arc<Clip>,
     source: Option<wl_data_source::WlDataSource>,
     _icon: Option<DragIcon>,
+    source_task: u64,
+    source_object: Option<TaskObjectId>,
     internal_target: bool,
     target_task: Option<u64>,
     drop_sent: bool,
     wayland_finished: bool,
     super_drag: bool,
+    shelf_notified: bool,
+}
+
+impl OutgoingDrag {
+    fn is_super_source(&self, target: Option<TaskObjectId>, android_task: Option<u64>) -> bool {
+        is_super_source_drop(
+            self.super_drag,
+            self.source_task,
+            self.source_object,
+            target,
+            android_task,
+        )
+    }
+}
+
+fn is_super_source_drop(
+    super_drag: bool,
+    source_task: u64,
+    source_object: Option<TaskObjectId>,
+    target: Option<TaskObjectId>,
+    android_task: Option<u64>,
+) -> bool {
+    super_drag
+        && (target.is_some() && source_object == target
+            || android_task.is_some_and(|task| task == source_task))
+}
+
+const TRANSFER_SHELF_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Keep the Dux transfer shelf in external-drag standby while a drag source
+/// owned by the presenter is active. `dms` IPC is synchronous and completes
+/// in a few milliseconds; the bound keeps a wedged IPC from blocking Wayland.
+fn transfer_shelf_drag(active: bool) -> bool {
+    let action = if active { "dragBegin" } else { "dragEnd" };
+    let dms = if Path::new("/usr/bin/dms").is_file() {
+        "/usr/bin/dms"
+    } else {
+        "dms"
+    };
+    let mut child = match Command::new(dms)
+        .args(["ipc", "call", "transferShelf", action])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            eprintln!("Droidloom transfer shelf: {action} launch failed: {error}");
+            return false;
+        }
+    };
+    let deadline = Instant::now() + TRANSFER_SHELF_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return true;
+                }
+                eprintln!("Droidloom transfer shelf: {action} exited with {status}");
+                return false;
+            }
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                eprintln!("Droidloom transfer shelf: {action} timed out");
+                return false;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            Err(error) => {
+                eprintln!("Droidloom transfer shelf: {action} wait failed: {error}");
+                return false;
+            }
+        }
+    }
 }
 
 struct DragIcon {
@@ -415,6 +494,15 @@ impl Clipboard {
             })
             .unwrap_or_default();
         if let Some(outgoing) = self.outgoing.as_ref() {
+            // A super-drag that never leaves its source window is a canceled
+            // gesture, not a drop back into the originating app. Rejecting the
+            // offer here also prevents the app from receiving a synthetic drop
+            // or paste that looks like a second send.
+            if outgoing.is_super_source(target, android_task) {
+                offer.accept(serial, None);
+                offer.destroy();
+                return;
+            }
             let (Some(target), Some(task)) = (target, android_task) else {
                 offer.accept(serial, None);
                 offer.destroy();
@@ -549,7 +637,11 @@ impl Clipboard {
                 return;
             };
             if super_drag {
-                if let Some(task) = dnd.android_task {
+                let same_source = self
+                    .outgoing
+                    .as_ref()
+                    .is_some_and(|out| out.is_super_source(Some(dnd.target), dnd.android_task));
+                if !same_source && let Some(task) = dnd.android_task {
                     eprintln!(
                         "Droidloom super drop: task={task} position={:?} size={:?}",
                         dnd.position, dnd.surface_size
@@ -666,8 +758,13 @@ impl Clipboard {
             return false;
         };
         let super_drag = pending.super_drag;
+        let source_task = pending.source_task;
+        let source_object = pending.source_object;
         let clip = Arc::new(pending.clip);
         let icon = drag_icon(compositor, shm, clip.description.preview.as_deref(), qh);
+        // The shelf must know about an external drag before start_drag so its
+        // edge peek and input mask are ready for the first pointer entry.
+        let shelf_notified = transfer_shelf_drag(true);
         let source = self.backend.start_drag(
             id.clone(),
             clip.clone(),
@@ -677,6 +774,9 @@ impl Clipboard {
             qh,
         );
         let Some(source) = source else {
+            if shelf_notified {
+                transfer_shelf_drag(false);
+            }
             eprintln!("Droidloom drag-and-drop: rejecting {id}: core data device unavailable");
             self.reject_drag(&id);
             return false;
@@ -686,11 +786,14 @@ impl Clipboard {
             clip,
             source: Some(source),
             _icon: icon,
+            source_task,
+            source_object,
             internal_target: false,
             target_task: None,
             drop_sent: false,
             wayland_finished: false,
             super_drag,
+            shelf_notified,
         });
         true
     }
@@ -702,6 +805,10 @@ impl Clipboard {
             return false;
         }
         out.wayland_finished = true;
+        if out.shelf_notified {
+            out.shelf_notified = false;
+            transfer_shelf_drag(false);
+        }
         let internal = out.internal_target;
         let dropped = out.drop_sent;
         if !internal && !dropped {
@@ -729,6 +836,10 @@ impl Clipboard {
     }
     fn cancel_outgoing(&mut self) {
         if let Some(mut out) = self.outgoing.take() {
+            if out.shelf_notified {
+                out.shelf_notified = false;
+                transfer_shelf_drag(false);
+            }
             self.retired_drags
                 .push_back((Instant::now(), out.clip.clone()));
             if let Some(source) = out.source.take() {
@@ -1073,6 +1184,7 @@ impl Clipboard {
                     }
                     if let Some(old) = self.pending_drag.replace(PendingDrag {
                         source_task,
+                        source_object: None,
                         clip,
                         super_drag: false,
                     }) {
@@ -1677,6 +1789,33 @@ mod tests {
             vec!["image/png".to_string()]
         );
         assert!(selected_mimes(&["application/octet-stream".into()]).is_empty());
+    }
+
+    #[test]
+    fn super_drag_over_its_source_window_is_canceled() {
+        let source = TaskObjectId(7);
+        assert!(is_super_source_drop(
+            true,
+            42,
+            Some(source),
+            Some(source),
+            Some(42)
+        ));
+        assert!(is_super_source_drop(true, 42, Some(source), None, Some(42)));
+        assert!(!is_super_source_drop(
+            true,
+            42,
+            Some(source),
+            Some(TaskObjectId(8)),
+            Some(43)
+        ));
+        assert!(!is_super_source_drop(
+            false,
+            42,
+            None,
+            Some(source),
+            Some(42)
+        ));
     }
 
     #[test]

@@ -2899,6 +2899,7 @@ impl App {
         };
         let pending = clipboard::PendingDrag {
             source_task: gesture.android_task,
+            source_object: Some(gesture.object),
             clip,
             super_drag: true,
         };
