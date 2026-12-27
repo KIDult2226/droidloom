@@ -102,7 +102,7 @@ fi
 
 # Only one cell runs in this installation; find the unshare helper that owns the
 # Android namespaces. This is the same namespace entry Droidloom's supervisor uses.
-pid=$(pgrep -f 'unshare .*droidloom-supervisor development-enter --spec /etc/droidloom/cell.json' | head -1)
+pid=$(pgrep -f 'unshare .* development-enter --spec /etc/droidloom/cell[.]json' | head -1)
 [ -n "$pid" ] || exit 0
 nsenter_cmd() {
     nsenter --target "$pid" --mount --uts --ipc --net --pid --cgroup --root --wd --env -- "$@"
