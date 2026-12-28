@@ -16,7 +16,7 @@ diff --git a/core/java/android/view/DroidloomSuperDrag.java b/core/java/android/
 new file mode 100644
 --- /dev/null
 +++ b/core/java/android/view/DroidloomSuperDrag.java
-@@ -0,0 +1,411 @@
+@@ -0,0 +1,460 @@
 +/*
 + * Copyright (C) 2026 The Android Open Source Project
 + *
@@ -146,11 +146,48 @@ new file mode 100644
 +    }
 +
 +    private static boolean isCandidate(View view) {
-+        if (view instanceof TextView || view instanceof ImageView) {
++        if (view instanceof TextView || view instanceof ImageView || isNeatTextView(view)) {
 +            return true;
 +        }
 +        String name = view.getClass().getName().toLowerCase(java.util.Locale.ROOT);
 +        return name.contains("image") || name.contains("photo");
++    }
++
++    private static boolean isNeatTextView(View view) {
++        for (Class<?> type = view.getClass(); type != null; type = type.getSuperclass()) {
++            if ("com.tencent.neattextview.textview.view.NeatTextView".equals(type.getName())) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    /**
++     * Reads the unwrapped source text from NeatTextView-style views (used by
++     * WeChat chat bubbles). getWrappedTextView() exposes the internal TextView,
++     * whose getText() preserves explicit newlines without layout-added wraps.
++     */
++    private static CharSequence neatTextValue(View view) {
++        try {
++            Method wrappedMethod = view.getClass().getMethod("getWrappedTextView");
++            Object wrapped = wrappedMethod.invoke(view);
++            if (wrapped instanceof TextView) {
++                CharSequence value = ((TextView) wrapped).getText();
++                if (value != null && value.length() > 0) {
++                    return value;
++                }
++            }
++        } catch (Throwable ignored) {
++        }
++        try {
++            Method valueMethod = view.getClass().getMethod("a");
++            Object value = valueMethod.invoke(view);
++            if (value instanceof CharSequence) {
++                return (CharSequence) value;
++            }
++        } catch (Throwable ignored) {
++        }
++        return null;
 +    }
 +
 +    private static void register(View view) {
@@ -274,25 +311,32 @@ new file mode 100644
 +    }
 +
 +    private static boolean captureText(View view, int[] bounds) {
-+        if (!(view instanceof TextView) || view instanceof EditText) {
++        if (view instanceof EditText) {
 +            return false;
 +        }
-+        TextView textView = (TextView) view;
-+        if (textView.getEditableText() != null
-+                || textView.getTransformationMethod() instanceof PasswordTransformationMethod) {
-+            return false;
-+        }
-+        int type = textView.getInputType();
-+        if ((type & InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_TEXT) {
-+            int variation = type & InputType.TYPE_MASK_VARIATION;
-+            if (variation == InputType.TYPE_TEXT_VARIATION_PASSWORD
-+                    || variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
-+                    || variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
-+                    || variation == InputType.TYPE_TEXT_VARIATION_WEB_EDIT_TEXT) {
++        CharSequence value;
++        if (view instanceof TextView) {
++            TextView textView = (TextView) view;
++            if (textView.getEditableText() != null
++                    || textView.getTransformationMethod() instanceof PasswordTransformationMethod) {
 +                return false;
 +            }
++            int type = textView.getInputType();
++            if ((type & InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_TEXT) {
++                int variation = type & InputType.TYPE_MASK_VARIATION;
++                if (variation == InputType.TYPE_TEXT_VARIATION_PASSWORD
++                        || variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
++                        || variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
++                        || variation == InputType.TYPE_TEXT_VARIATION_WEB_EDIT_TEXT) {
++                    return false;
++                }
++            }
++            value = textView.getText();
++        } else if (isNeatTextView(view)) {
++            value = neatTextValue(view);
++        } else {
++            return false;
 +        }
-+        CharSequence value = textView.getText();
 +        if (value == null) {
 +            return false;
 +        }
@@ -306,7 +350,12 @@ new file mode 100644
 +    }
 +
 +    private static String captureTextValue(View view) {
-+        CharSequence value = ((TextView) view).getText();
++        CharSequence value = null;
++        if (view instanceof TextView) {
++            value = ((TextView) view).getText();
++        } else if (isNeatTextView(view)) {
++            value = neatTextValue(view);
++        }
 +        return value == null ? null : value.toString();
 +    }
 +
