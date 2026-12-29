@@ -35,9 +35,9 @@
     "usage": "system, system_ext, and product are reusable base inputs; the Cuttlefish vendor, ODM, kernel, and boot images are inspection-only"
   },
   "mesa": {
-    "url": "https://archive.mesa3d.org/mesa-26.3.0.tar.xz",
-    "version": "26.3.0",
-    "sha256": "91d729aa68bb89e4ec857841300bbe922bcb3e52b1f97566ca83930d3b28343a",
-    "sha512": "b4abd266ecaf813ef078a0461bcdf7c03d2ecddeb5b6e1c51054fb0afe0d830c0f27fc78f0effe68df5ea7b48f76f4e6ca36ed9afe98513f0e4bf8e0bbbe96dd"
+    "url": "https://archive.mesa3d.org/mesa-26.3.3.tar.xz",
+    "version": "26.3.3",
+    "sha256": "36d5dd6f96244ceb3ab27e93cd20da63c8c57800151d032955d4d7adc81df025",
+    "sha512": "cdf57f90f9bec7e9d6480cbce6f449652916c48ff5279cea79ebda1c0e373f5e83044c73fe54555ef36e4a5bfa37ba8864b91726e10d3005a30003c7b6b7760d"
   }
 }

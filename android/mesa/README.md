@@ -1,6 +1,6 @@
 # Pinned Mesa Android build
 
-Droidloom builds Mesa 26.3.0 from the archive and checksums in the source lock.
+Droidloom builds Mesa 26.3.3 from the archive and checksums in the source lock.
 It uses Mesa's Android Meson wrapper with the pinned AOSP/Bionic compiler and
 Android API 37, rather than AOSP's incomplete generated Mesa Soong modules.
 
