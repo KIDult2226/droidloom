@@ -1,6 +1,9 @@
 [Unit]
 Description=Apply Dux Matugen palette to DroidLoom Android framework colors
 After=local-fs.target
+# Rapid DMS restarts or palette saves can touch multiple watched files within
+# 10s; never trip start-limit-hit and kill droidloom-monet-overlay.path.
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
