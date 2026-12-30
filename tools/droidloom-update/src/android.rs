@@ -1038,6 +1038,7 @@ const MESA_PATCHES: &[&str] = &[
     "0022-mesa-monotonic-gl-names.patch",
     "0024-mesa-ir3-cache-source-identity.patch",
     "0028-mesa-android-app-shader-cache.patch",
+    "0056-mesa-ir3-a8xx-mad-f32-delay.patch",
 ];
 // Applied after them and left out of the shader cache identity: they change no
 // shader of an Adreno (Mali models, a register Turnip sets, how much of its

@@ -1,0 +1,54 @@
+ir3/a8xx: add one extra delay cycle after FP32 MAD
+
+On A8XX, results of MAD_F32, MAD_F32_MUL2 and MAD_F32_DIV2 need one
+additional cycle before an ALU consumer. Model this in both the scheduler
+delay calculation and legalize ready-slot tracking, so independent
+instructions can fill the slot instead of inserting unconditional NOPs.
+
+Fixes the tiled shadow corruption in Genshin Impact on Adreno 830v1.
+
+--- a/src/freedreno/ir3/instr-a3xx.h
++++ b/src/freedreno/ir3/instr-a3xx.h
+@@ -671,6 +671,19 @@
+ }
+ 
+ static inline bool
++is_mad_f32(opc_t opc)
++{
++   switch (opc) {
++   case OPC_MAD_F32:
++   case OPC_MAD_F32_MUL2:
++   case OPC_MAD_F32_DIV2:
++      return true;
++   default:
++      return false;
++   }
++}
++
++static inline bool
+ is_madsh(opc_t opc)
+ {
+    switch (opc) {
+--- a/src/freedreno/ir3/ir3_delay.c
++++ b/src/freedreno/ir3/ir3_delay.c
+@@ -113,6 +113,8 @@
+       bool mismatched_half = (assigner->dsts[0]->flags & IR3_REG_HALF) !=
+                              (consumer->srcs[n]->flags & IR3_REG_HALF);
+       unsigned penalty = mismatched_half ? 3 : 0;
++      if (compiler->gen >= 8 && !mismatched_half && is_mad_f32(assigner->opc))
++         penalty += 1;
+       return compiler->delay_slots.alu_to_alu + penalty -
+              ir3_src_read_delay(compiler, consumer, n);
+    }
+--- a/src/freedreno/ir3/ir3_legalize.c
++++ b/src/freedreno/ir3/ir3_legalize.c
+@@ -615,6 +615,9 @@
+                   delay = (consumer_alu && matching_size)
+                              ? compiler->delay_slots.alu_to_alu
+                              : compiler->delay_slots.non_alu;
++                  if (compiler->gen >= 8 && consumer_alu && matching_size &&
++                      is_mad_f32(instr->opc))
++                     delay += 1;
+                }
+ 
+                if (!matching_size) {
