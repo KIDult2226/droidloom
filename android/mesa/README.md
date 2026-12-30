@@ -72,6 +72,11 @@ Runtime patches under `android/aosp-patches/`:
 - `0042-mesa-panfrost-g78-g710.patch`: model entries for the Mali-G78 (Pixel 6)
   and Mali-G710 (Pixel 7). It stays out of the shader cache identity, which
   only Adreno drivers read.
+- `0045-mesa-ir3-a8xx-mad-f32-delay.patch`: on A8XX, `MAD_F32` and its
+  MUL2/DIV2 forms need one more delay cycle before an ALU consumer. The
+  scheduler delay model and legalize ready-slot tracking both include it;
+  independent instructions still fill the slot, so no unconditional NOPs are
+  inserted. Fixes tiled shadow corruption in Genshin Impact on Adreno 830v1.
 
 Validate a new host using real Android allocations, raw DMA-BUF and native
 Android EGL imports, GPU rendering/readback, native fences and synchronized CPU

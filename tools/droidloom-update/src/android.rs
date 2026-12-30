@@ -915,6 +915,7 @@ const MESA_PATCHES: &[&str] = &[
     "0022-mesa-monotonic-gl-names.patch",
     "0024-mesa-ir3-cache-source-identity.patch",
     "0028-mesa-android-app-shader-cache.patch",
+    "0045-mesa-ir3-a8xx-mad-f32-delay.patch",
 ];
 // Applied after them and left out of the shader cache identity: they only
 // touch Mali, and Adreno games must not compile their shaders again for them.
