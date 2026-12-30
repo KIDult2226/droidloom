@@ -83,6 +83,11 @@ Runtime patches under `android/aosp-patches/`:
   and until it takes the data HWUI asks again after every frame. The disk
   cache of `0028` holds every compiled shader. It changes none, so it stays
   out of the shader cache identity.
+- `0056-mesa-ir3-a8xx-mad-f32-delay.patch`: on A8XX, `MAD_F32` and its
+  MUL2/DIV2 forms need one more delay cycle before an ALU consumer. The
+  scheduler delay model and legalize ready-slot tracking both include it;
+  independent instructions still fill the slot, so no unconditional NOPs are
+  inserted. Fixes tiled shadow corruption in Genshin Impact on Adreno 830v1.
 
 Validate a new host using real Android allocations, raw DMA-BUF and native
 Android EGL imports, GPU rendering/readback, native fences and synchronized CPU
