@@ -2,16 +2,13 @@
 Description=Watch Dux Matugen palette for DroidLoom Android colors
 
 [Path]
+# Use PathChanged only: combining PathChanged and PathModified fires twice per
+# atomic save/write and trips systemd start limits during DMS restarts.
 PathChanged=/home/kidult226/.cache/dms/dms-colors.json
-PathModified=/home/kidult226/.cache/dms/dms-colors.json
 PathChanged=/home/kidult226/.local/state/dms/dms-colors.json
-PathModified=/home/kidult226/.local/state/dms/dms-colors.json
 PathChanged=/home/kidult226/.local/state/DankMaterialShell/dms-colors.json
-PathModified=/home/kidult226/.local/state/DankMaterialShell/dms-colors.json
 PathChanged=/home/kidult226/.config/dms/settings.json
-PathModified=/home/kidult226/.config/dms/settings.json
 PathChanged=/home/kidult226/.config/DankMaterialShell/settings.json
-PathModified=/home/kidult226/.config/DankMaterialShell/settings.json
 Unit=droidloom-monet-overlay.service
 
 [Install]
