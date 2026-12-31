@@ -717,8 +717,9 @@ final class DroidloomTaskBackend {
     private void sendHostDragEvent(IWindow client, int action, float x, float y, int displayId,
             int flags, ClipDescription description, ClipData data,
             IDragAndDropPermissions permissions) {
-        DragEvent event = DragEvent.obtain(action, x, y, 0f, 0f, displayId, flags, null,
-                description, data, null, permissions, true);
+        DragEvent event = DragEvent.obtain(action, x, y, 0f, 0f, displayId, flags,
+                0 /* inputSource */, 0 /* metaState */, null, description, data, null,
+                permissions, true);
         try {
             client.dispatchDragEvent(event);
         } catch (RemoteException error) {

@@ -604,8 +604,8 @@ final class DroidloomDragBridge {
             ClipDescription description, ClipData data, IDragAndDropPermissions permissions,
             boolean result) {
         if (client == null) return;
-        DragEvent event = DragEvent.obtain(action, x, y, 0f, 0f, 0, flags, null, description,
-                data, null, permissions, result);
+        DragEvent event = DragEvent.obtain(action, x, y, 0f, 0f, 0, flags, 0 /* inputSource */,
+                0 /* metaState */, null, description, data, null, permissions, result);
         try {
             client.dispatchDragEvent(event);
         } catch (RemoteException error) {
