@@ -72,6 +72,7 @@ The resulting SurfaceFlinger restarts caused framework restarts, app exits/freez
 
 - `wrappers/tb522fu-droidloomd`: checksum-gated wrapper passing `--supervisor` to the patched aarch64 supervisor; falls back to packaged binaries after a package update.
 - `wrappers/tb522fu-droidloom-window`: checksum-gated wrapper selecting the patched presenter (back button / wide colour) and falling back to the packaged presenter.
+- The v75 rebase carries the Y900 memory-limiter/cgroup/`/proc` patches in `runtime/droidloom-supervisor` and ships `packaging/compat/lmkd-real.rc` in the image package's runtime tree. The old `droidloom-y900-memlimiter-poc` package and its `55-memlimiter-poc.conf` drop-in are obsolete; use `/usr/lib/droidloom/current/compat/lmkd-real.rc` for real LMKD and remove the old package/drop-in.
 - `monet/`: Dux/DMS Matugen → Android Monet bridge:
   - `droidloom-matugen-theme` + user units (`ThemeManagerService` settings payload from `dms-colors.json`); inactive on this Android 17 image because it has no `ThemeManagerService`.
   - `droidloom-monet-overlay` root script fabricating `com.android.shell:DroidloomMonet` via `cmd overlay fabricate` / `enable`; `install-root-overlay.sh` installs it plus `palette-gen/` build output (`droidloom-monet-palette`).

@@ -10,7 +10,14 @@
 #     Dux/DMS scheme as dms-colors.json.
 set -u
 PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-HOME_DIR="${DROIDLOOM_THEME_HOME:-/home/kidult226}"
+HOME_DIR="${DROIDLOOM_THEME_HOME:-}"
+if [ -z "$HOME_DIR" ] && [ -n "${SUDO_UID:-}" ]; then
+    HOME_DIR=$(getent passwd "$SUDO_UID" 2>/dev/null | cut -d: -f6)
+fi
+if [ -z "$HOME_DIR" ]; then
+    HOME_DIR=$(getent passwd 1000 2>/dev/null | cut -d: -f6)
+fi
+HOME_DIR="${HOME_DIR:-${HOME:-/root}}"
 STATE="${DROIDLOOM_MONET_STATE:-/run/droidloom-monet-overlay.sha256}"
 LOG="${DROIDLOOM_MONET_LOG:-/run/droidloom-monet-overlay.log}"
 NAME="DroidloomMonet"

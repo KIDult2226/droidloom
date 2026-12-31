@@ -7,4 +7,5 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
+Environment=DROIDLOOM_THEME_HOME=@HOME@
 ExecStart=/usr/local/libexec/droidloom-monet-overlay

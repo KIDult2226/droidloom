@@ -76,6 +76,13 @@ release's version; its Cargo output stays in the build workspace's
 Droidloom; the Debian and RPM runtime leaves that dependency out until the
 GUI has packages there. See `gui/README.md`.
 
+The GUI renders through Vulkan and requires a working GPU Vulkan ICD at
+runtime. `vulkan-icd-loader` is only the loader; install the ICD for the host
+GPU (for example `vulkan-radeon`, `vulkan-intel`, `vulkan-nouveau`,
+`nvidia-utils` or `vulkan-swrast`). Without one, `droidloom-gui` exits with
+a clear error instead of silently falling back to GPUI's OpenGL backend, which
+does not render the window correctly.
+
 `droidloom-base` holds the Android partitions that change only with the pinned
 base, Teto or the image policy: `system.img`, `system_ext.img` and
 `product.img`, about 850 MiB of each architecture's download. Their derivation
@@ -107,7 +114,11 @@ publishes the rest.
 
 ### Manually controlled local worker
 
-The runner and all its build state live under `/mnt/puck/logix/droidloom`:
+The runner and all its build state live under the directory named by
+`DROIDLOOM_RUNNER_ROOT` (the upstream maintainer's default is
+`/mnt/puck/logix/droidloom`). `DROIDLOOM_SYSROOT_UPDATE` selects the
+`alarm-sysroot` helper and `DROIDLOOM_RUNNER_REPO` selects the GitHub
+`owner/name` used for runner registration and API calls:
 
 - `runner/`: official GitHub runner, credentials and diagnostic logs.
 - `work/`: Actions checkouts and temporary files, cleaned by checkout each run.
@@ -117,9 +128,11 @@ The runner and all its build state live under `/mnt/puck/logix/droidloom`:
 - `cache/cargo-home/`: host Cargo downloads.
 - `sysroot/`: Arch Linux ARM root filesystem the aarch64 host programs link
   against, with development headers and pkg-config files. It is a pacman
-  root kept by Denial OS's `denial/tools/alarm-sysroot`: `runner start`
+  root kept by the configured `alarm-sysroot` helper (default
+  `/mnt/development/denial-os/denial/tools/alarm-sysroot`): `runner start`
   brings it to the live Arch Linux ARM repositories and refuses to arm when
-  that fails, and the job does it again before it builds.
+  that fails, and the job does it again before it builds. Local builds do not
+  require this runner root; see the build commands above.
 
 The machine needs the usual build prerequisites plus `gh` (authenticated with
 repository administration access for runner registration), `curl`, `tar`,
@@ -988,8 +1001,9 @@ other packages (`ship gapps` in `.github/workflows/ship.yml`). Their pkgver come
 from `inputs.json` / `android/manifest/microg-lock.json` and their pkgrel is the release of the Android base they were built
 for, `4.9.20260513-49` or `0.3.19.252432-49` for base `0.1.0-49`, so a new base upgrades them.
 
-The worker keeps everything in `/mnt/puck/logix/droidloom/gapps`, named to the
-job by `DROIDLOOM_GAPPS`; `runner start` refuses without it:
+The worker keeps everything in the `gapps` folder below
+`DROIDLOOM_RUNNER_ROOT` (default `/mnt/puck/logix/droidloom/gapps`), named to
+the job by `DROIDLOOM_GAPPS`; `runner start` refuses without it:
 
 - `inputs.json`: `version`, the LiteGapps `archive` and its `sha256`, `aapt2`,
   `apksigner`, and under `architectures` one entry per architecture that gets

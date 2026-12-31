@@ -2,21 +2,41 @@
 use super::{Result, require_user, run};
 use clap::Subcommand;
 use std::{
-    fs,
+    env, fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
-const ROOT: &str = "/mnt/puck/logix/droidloom";
+/// Defaults for the upstream maintainer's machine; override through
+/// `DROIDLOOM_RUNNER_ROOT`, `DROIDLOOM_SYSROOT_UPDATE` and
+/// `DROIDLOOM_RUNNER_REPO` when reusing the runner elsewhere.
+const DEFAULT_ROOT: &str = "/mnt/puck/logix/droidloom";
+const DEFAULT_SYSROOT_UPDATE: &str = "/mnt/development/denial-os/denial/tools/alarm-sysroot";
+const DEFAULT_REPO: &str = "denialwm/droidloom";
 const UNIT: &str = "droidloom-actions-runner";
 const NAME: &str = "droidloom-puck";
+
+fn root() -> PathBuf {
+    env::var_os("DROIDLOOM_RUNNER_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_ROOT))
+}
+
 /// Keeps the ARM64 sysroot a pacman root at the live Arch Linux ARM
 /// repositories; the same tool every Denial OS aarch64 pipeline runs.
-const SYSROOT_UPDATE: &str = "/mnt/development/denial-os/denial/tools/alarm-sysroot";
+fn sysroot_update() -> PathBuf {
+    env::var_os("DROIDLOOM_SYSROOT_UPDATE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_SYSROOT_UPDATE))
+}
+
+fn repo() -> String {
+    env::var("DROIDLOOM_RUNNER_REPO").unwrap_or_else(|_| DEFAULT_REPO.to_owned())
+}
 
 #[derive(Subcommand)]
 pub enum Action {
-    /// Download the current official x64 runner into /mnt/puck (stopped).
+    /// Download the current official x64 runner into the configured root (stopped).
     Setup,
     /// Register and start a runner for one job; run before pushing main.
     Start,
@@ -34,7 +54,7 @@ fn api(endpoint: &str, method: &str) -> Result<serde_json::Value> {
             "api",
             "--method",
             method,
-            &format!("repos/denialwm/droidloom/{endpoint}"),
+            &format!("repos/{}/{endpoint}", repo()),
         ])
         .output()?;
     if !output.status.success() {
@@ -75,7 +95,8 @@ fn unregister(directory: &Path) -> Result<()> {
 
 pub fn execute(action: Action) -> Result<()> {
     require_user()?;
-    let root = PathBuf::from(ROOT);
+    let root = root();
+    let sysroot_update = sysroot_update();
     let directory = root.join("runner");
     match action {
         Action::Setup => {
@@ -141,11 +162,11 @@ pub fn execute(action: Action) -> Result<()> {
             // repositories now, and fail here, not hours into it. The job
             // updates it again before it builds.
             let sysroot = root.join("sysroot");
-            let status = Command::new(SYSROOT_UPDATE)
+            let status = Command::new(&sysroot_update)
                 .arg("update")
                 .arg(&sysroot)
                 .status()
-                .map_err(|error| format!("cannot run {SYSROOT_UPDATE}: {error}"))?;
+                .map_err(|error| format!("cannot run {}: {error}", sysroot_update.display()))?;
             if !status.success() {
                 return Err(
                     format!("could not update the ARM64 sysroot {}", sysroot.display()).into(),
@@ -168,7 +189,7 @@ pub fn execute(action: Action) -> Result<()> {
                     "--unattended",
                     "--ephemeral",
                     "--url",
-                    "https://github.com/denialwm/droidloom",
+                    &format!("https://github.com/{}", repo()),
                     "--name",
                     NAME,
                     "--labels",
@@ -218,7 +239,8 @@ pub fn execute(action: Action) -> Result<()> {
                     root.display()
                 ))
                 .arg(format!(
-                    "--setenv=DROIDLOOM_ARM64_SYSROOT_UPDATE={SYSROOT_UPDATE}"
+                    "--setenv=DROIDLOOM_ARM64_SYSROOT_UPDATE={}",
+                    sysroot_update.display()
                 ))
                 .arg(format!("--setenv=DROIDLOOM_GAPPS={}/gapps", root.display()))
                 .arg(directory.join("run.sh")));
@@ -237,7 +259,10 @@ pub fn execute(action: Action) -> Result<()> {
             if work.join("containers").exists() {
                 run(super::podman(&work).args(["stop", "--all", "--time", "10"]))?;
             }
-            println!("Runner stopped and unregistered; caches retained in {ROOT}");
+            println!(
+                "Runner stopped and unregistered; caches retained in {}",
+                root.display()
+            );
         }
         Action::Status => {
             println!(

@@ -503,6 +503,7 @@ pub fn assemble_artifacts(
     }
     for (src, dst) in [
         ("packaging/compat/lmkd.rc", "compat/lmkd-first-pixels.rc"),
+        ("packaging/compat/lmkd-real.rc", "compat/lmkd-real.rc"),
         ("packaging/compat/netd.rc", "compat/netd-mainline-bpf.rc"),
         (
             "packaging/compat/netbpfload.rc",

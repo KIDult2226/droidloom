@@ -10,6 +10,14 @@ url='https://github.com/denialwm/droidloom'
 license=(GPL-3.0-or-later)
 depends=(glibc libgcc wayland libxkbcommon fontconfig
   vulkan-icd-loader)
+# vulkan-icd-loader is only the loader; a GPU Vulkan ICD is a runtime
+# requirement. Droidloom refuses to start without one instead of silently
+# falling back to its broken OpenGL renderer.
+optdepends=('vulkan-radeon: AMD Vulkan ICD'
+  'vulkan-intel: Intel Vulkan ICD'
+  'vulkan-nouveau: Nouveau Vulkan ICD'
+  'nvidia-utils: NVIDIA Vulkan ICD'
+  'vulkan-swrast: software Vulkan ICD')
 options=(!strip !debug !lto)
 
 package() {

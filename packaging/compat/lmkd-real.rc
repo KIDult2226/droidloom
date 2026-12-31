@@ -1,0 +1,32 @@
+# Candidate real LMKD for the Droidloom cell. Uses stock /system/bin/lmkd.
+# Conservative PSI policy: only the partial-stall monitor is registered.
+# Critical full-stall events are disabled because that path kills with
+# min_score_adj=0; watermark and post-kill thresholds are capped to cached or
+# empty processes (oom_score_adj >= 800). Delays PSI monitor setup until
+# ActivityManager signals boot completion.
+service lmkd /system/bin/lmkd
+    class core
+    user lmkd
+    group lmkd system readproc
+    capabilities DAC_OVERRIDE KILL IPC_LOCK SYS_NICE SYS_RESOURCE
+    socket lmkd seqpacket+passcred 0660 system system
+    task_profiles ServiceCapacityLow
+    stdio_to_kmsg
+
+on early-init
+    setprop ro.lmk.delay_monitors_until_boot true
+    setprop ro.lmk.use_new_strategy true
+    setprop ro.lmk.lowmem_min_oom_score 800
+    setprop ro.lmk.pressure_after_kill_min_score 800
+    setprop ro.lmk.psi_partial_stall_ms 150
+    setprop ro.lmk.psi_complete_stall_ms 0
+    setprop ro.lmk.psi_window_size_ms 1000
+    setprop ro.lmk.kill_heaviest_task true
+    setprop ro.lmk.kill_timeout_ms 500
+    setprop ro.lmk.swap_free_low_percentage 10
+
+on property:lmkd.reinit=1
+    exec_background /system/bin/lmkd --reinit
+
+on property:sys.boot_completed=1
+    exec_background /system/bin/lmkd --boot_completed

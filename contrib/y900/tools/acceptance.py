@@ -18,7 +18,7 @@ import argparse, json, os, pwd, shutil, signal, socket, struct, subprocess as sp
 import sys, tempfile, time
 from pathlib import Path as P
 
-HOME = P("/home/kidult226")
+HOME = P.home()
 PORT = HOME / ".cache/y900-daily/droidloom-port"
 TOUCH = HOME / ".cache/y900-daily/touch.WEIMGDDB"
 SWAYBASE = HOME / ".cache/y900-daily/surface/bin/usr"

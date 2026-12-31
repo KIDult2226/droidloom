@@ -43,7 +43,7 @@ normal display hit-testing/focus so both TaskFragment windows receive touch.
 - Install path: `/usr/lib/droidloom/runtime/lib64/libinputflinger.so`
 - Original SHA-256: `c01c0ad92b56dd45dcb9998274e91811f8bca1208b8b02c374a0ba0526dac800`
 - Patched SHA-256: `3b51b58b6f667162bbb718135271384bbb51966cd99c1b641b7b25269c0e5ee7`
-- Backup before patching: `/home/kidult226/.local/state/y900/droidloom-wechat221-backup/libinputflinger.orig.so`
+- Backup before patching: `~/.local/state/y900/droidloom-wechat221-backup/libinputflinger.orig.so`
 
 Example patch application after verifying the original SHA-256:
 
@@ -63,7 +63,7 @@ DroidLoom loads `/system_ext/framework/androidx.window.extensions.jar` for
 ActivityEmbedding. `/etc/droidloom/cell.json` overrides it with a patched copy
 at `/usr/lib/droidloom/current/framework-ext/androidx.window.extensions.jar`.
 Back up `cell.json` before changing the override (Y900 backup:
-`/home/kidult226/.local/state/y900/droidloom-embedding218-backup/cell.json.orig`).
+`~/.local/state/y900/droidloom-embedding218-backup/cell.json.orig`).
 
 Patched jar SHA-256 (v4): `312db5ea3c96a5217eefaee30b6f0ea676ee2cc2b69b9ecbd2b1244e453c9427`
 (v3 `d4ff5ec3…` used a translucent divider and crashed Settings' AndroidX

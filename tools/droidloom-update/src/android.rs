@@ -1078,6 +1078,13 @@ pub fn build_targets(
     if !audio_only {
         remove_retired_vendor_modules(&out.join("target/product").join(product))?;
     }
+    // `prepare_build` projects the Teto tree even for products that do not
+    // build or link the translator (aarch64). Teto is not in the sparse source
+    // lock, so make sure the pinned checkout exists in a fresh arm64-only cache
+    // too; only x86_64 records a built translator artifact.
+    if product == "droidloom_arm64" && !audio_only && !framework_only {
+        crate::native_bridge::prepare_source(repo, source)?;
+    }
     let native_bridge_source = if audio_only || framework_only || product == "droidloom_arm64" {
         None
     } else {

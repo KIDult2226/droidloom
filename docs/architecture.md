@@ -1055,9 +1055,9 @@ failed or establish complete support for every task-profile action.
 
 The focused native tests, Mesa worker test, ARM64/Android builds, APK signer
 verification and disposable controller integration probes passed. The raw logs,
-exact artifact manifest and rollback instructions are retained outside Git at
-`/mnt/development/moto70edge/droidloom-prep/cpu-placement-implementation/`.
-No UI test event was generated, and no frame-time gain is claimed from these
+exact artifact manifest and rollback instructions are retained outside Git
+with the project's private evidence set (not required to build or run
+Droidloom). No UI test event was generated, and no frame-time gain is claimed from these
 health and affinity checks.
 
 ### Initial inspection (before implementation)
@@ -1167,8 +1167,8 @@ The current checkout has existing development edits; this inspection does not
 assert that its complete source tree matches every installed binary.
 
 Raw process, affinity, installed profile/mount and journal evidence is retained
-outside Git at `/mnt/development/moto70edge/droidloom-prep/cpu-placement-audit/`.
-No runtime code, affinity, controller configuration, service, Android image or
+outside Git with the project's private evidence set (not required to build or
+run Droidloom). No runtime code, affinity, controller configuration, service, Android image or
 frequency policy was changed during this inspection. No UI event was generated.
 No performance gain is claimed until the user exercises the Android frame path
 with comparable before/after timing data.
