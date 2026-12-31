@@ -1,7 +1,9 @@
+diff --git a/services/core/java/com/android/server/wm/DragDropController.java b/services/core/java/com/android/server/wm/DragDropController.java
+index 05cf08f9..6f717cf7 100644
 --- a/services/core/java/com/android/server/wm/DragDropController.java
 +++ b/services/core/java/com/android/server/wm/DragDropController.java
-@@ -168,6 +168,25 @@
-                     + touchY + ") thumb center(" + thumbCenterX + "," + thumbCenterY + ")");
+@@ -191,6 +191,25 @@ class DragDropController {
+                     + "," + thumbCenterY + ")");
          }
  
 +        if (DroidloomTaskBackend.ENABLED) {
@@ -26,8 +28,8 @@
          final IBinder dragToken = new Binder();
          final boolean callbackResult = mCallback.get().prePerformDrag(window, dragToken,
                  touchSource, touchX, touchY, thumbCenterX, thumbCenterY, data);
-@@ -321,6 +340,14 @@
-             Slog.d(TAG_WM, "Drop result=" + consumed + " reported by " + token);
+@@ -370,6 +389,14 @@ class DragDropController {
+             Slog.d(TAG_WM, "Drop result=" + consumed + " reported by " + dropWindow.getName());
          }
  
 +        if (DroidloomTaskBackend.ENABLED) {
@@ -41,7 +43,7 @@
          mCallback.get().preReportDropResult(window, consumed);
          try {
              synchronized (mService.mGlobalLock) {
-@@ -466,6 +493,10 @@
+@@ -517,6 +544,10 @@ class DragDropController {
              Slog.d(TAG_WM, "cancelDragAndDrop");
          }
  
