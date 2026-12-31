@@ -79,10 +79,10 @@ index 49740f3..87c4ed6 100644
  
  } // namespace inputdispatcher
 diff --git a/services/inputflinger/dispatcher/InputDispatcher.cpp b/services/inputflinger/dispatcher/InputDispatcher.cpp
-index cf30e9d..3df2056 100644
+index eab5f01..1008980 100644
 --- a/services/inputflinger/dispatcher/InputDispatcher.cpp
 +++ b/services/inputflinger/dispatcher/InputDispatcher.cpp
-@@ -644,15 +644,15 @@ std::optional<std::string> verifyTargetedInjection(const sp<WindowInfoHandle>& w
+@@ -644,16 +644,16 @@ std::optional<std::string> verifyTargetedInjection(const sp<WindowInfoHandle>& w
                                                     const EventEntry& entry) {
      if (entry.injectionState == nullptr ||
          (!entry.injectionState->targetUid &&
@@ -95,13 +95,14 @@ index cf30e9d..3df2056 100644
          return "No valid window target for targeted injection.";
      }
 -    if (entry.injectionState->targetApplicationToken != nullptr &&
--        window->getApplicationToken() != entry.injectionState->targetApplicationToken) {
 +    if (entry.injectionState->targetApplication != nullptr &&
+         !window->getInfo()->isSpy() &&
+-        window->getApplicationToken() != entry.injectionState->targetApplicationToken) {
 +        !entry.injectionState->targetApplication->contains(window->getApplicationToken())) {
          return "Injected event targeted at an application token would be dispatched to window '" +
                  window->getName() + "' belonging to another application token.";
      }
-@@ -1680,15 +1680,15 @@ void InputDispatcher::addRecentEventLocked(std::shared_ptr<const EventEntry> ent
+@@ -1681,15 +1681,15 @@ void InputDispatcher::addRecentEventLocked(std::shared_ptr<const EventEntry> ent
  sp<WindowInfoHandle> InputDispatcher::DispatcherWindowInfo::findTouchedWindowAt(
          ui::LogicalDisplayId displayId, float x, float y, bool isStylus,
          const sp<android::gui::WindowInfoHandle> ignoreWindow,
@@ -120,7 +121,7 @@ index cf30e9d..3df2056 100644
              continue;
          }
  
-@@ -1701,10 +1701,10 @@ sp<WindowInfoHandle> InputDispatcher::DispatcherWindowInfo::findTouchedWindowAt(
+@@ -1702,10 +1702,10 @@ sp<WindowInfoHandle> InputDispatcher::DispatcherWindowInfo::findTouchedWindowAt(
  }
  
  sp<WindowInfoHandle> InputDispatcher::DispatcherWindowInfo::findWindowByApplicationToken(
@@ -133,7 +134,7 @@ index cf30e9d..3df2056 100644
              !info.inputConfig.test(WindowInfo::InputConfig::NOT_VISIBLE) &&
              !info.inputConfig.test(WindowInfo::InputConfig::NOT_FOCUSABLE) &&
              !info.inputConfig.test(WindowInfo::InputConfig::NO_INPUT_CHANNEL)) {
-@@ -2702,28 +2702,43 @@ std::expected<sp<WindowInfoHandle>, InputEventInjectionResult>
+@@ -2703,28 +2703,43 @@ std::expected<sp<WindowInfoHandle>, InputEventInjectionResult>
  InputDispatcher::findFocusedWindowTargetLocked(nsecs_t currentTime, const EventEntry& entry,
                                                 nsecs_t& nextWakeupTime) {
      ui::LogicalDisplayId displayId = getTargetDisplayId(entry);
@@ -187,7 +188,7 @@ index cf30e9d..3df2056 100644
          ALOGW("Dropping targeted %s event because its application has no input window on "
                "display %s.",
                entry.injectionState != nullptr ? "injected" : "host controller",
-@@ -2805,7 +2820,7 @@ InputDispatcher::findFocusedWindowTargetLocked(nsecs_t currentTime, const EventE
+@@ -2806,7 +2821,7 @@ InputDispatcher::findFocusedWindowTargetLocked(nsecs_t currentTime, const EventE
      // often anticipate pending UI changes when typing on a keyboard.
      // To obtain this behavior, we must serialize key events with respect to all
      // prior input events.
@@ -196,7 +197,7 @@ index cf30e9d..3df2056 100644
          if (shouldWaitToSendKeyLocked(currentTime, focusedWindowHandle->getName().c_str())) {
              nextWakeupTime = std::min(nextWakeupTime, *mKeyIsWaitingForEventsTimeout);
              return std::unexpected(InputEventInjectionResult::PENDING);
-@@ -2877,14 +2892,15 @@ InputDispatcher::DispatcherTouchState::findTouchedWindowTargets(
+@@ -2878,14 +2893,15 @@ InputDispatcher::DispatcherTouchState::findTouchedWindowTargets(
          // Outside targets should be added upon first dispatched DOWN event. That means, this should
          // be a pointer that would generate ACTION_DOWN, *and* touch should not already be down.
          const bool isStylus = isPointerFromStylus(entry, pointerIndex);
@@ -216,16 +217,16 @@ index cf30e9d..3df2056 100644
              targets += findOutsideTargets(displayId, newTouchedWindowHandle, pointer.id, dump);
          }
          LOG_IF(INFO, newTouchedWindowHandle == nullptr)
-@@ -2916,7 +2932,7 @@ InputDispatcher::DispatcherTouchState::findTouchedWindowTargets(
+@@ -2917,7 +2933,7 @@ InputDispatcher::DispatcherTouchState::findTouchedWindowTargets(
          }
  
          std::vector<sp<WindowInfoHandle>> newTouchedWindows;
--        if (targetApplicationToken == nullptr) {
-+        if (targetApplication == nullptr) {
+-        if (targetApplicationToken == nullptr || newTouchedWindowHandle != nullptr) {
++        if (targetApplication == nullptr || newTouchedWindowHandle != nullptr) {
              newTouchedWindows = findTouchedSpyWindowsAt(displayId, x, y, isStylus, entry.deviceId,
                                                          mWindowInfos);
          }
-@@ -2971,7 +2987,7 @@ InputDispatcher::DispatcherTouchState::findTouchedWindowTargets(
+@@ -2972,7 +2988,7 @@ InputDispatcher::DispatcherTouchState::findTouchedWindowTargets(
                  // SCROLL because the wallpaper engine only supports touch events.  We would need to
                  // add a mechanism similar to View.onGenericMotionEvent to enable wallpapers to
                  // handle these events.
@@ -234,7 +235,7 @@ index cf30e9d..3df2056 100644
                      targetFlags.test(InputTarget::Flags::FOREGROUND) &&
                      windowHandle->getInfo()->inputConfig.test(
                              gui::WindowInfo::InputConfig::DUPLICATE_TOUCH_TO_WALLPAPER)) {
-@@ -3045,13 +3061,14 @@ InputDispatcher::DispatcherTouchState::findTouchedWindowTargets(
+@@ -3046,13 +3062,14 @@ InputDispatcher::DispatcherTouchState::findTouchedWindowTargets(
              sp<WindowInfoHandle> oldTouchedWindowHandle =
                      tempTouchState.getFirstForegroundWindowHandle(entry.deviceId);
              LOG_ALWAYS_FATAL_IF(oldTouchedWindowHandle == nullptr);
@@ -252,7 +253,7 @@ index cf30e9d..3df2056 100644
  
              // Verify targeted injection.
              if (const auto err = verifyTargetedInjection(newTouchedWindowHandle, entry); err) {
-@@ -5351,7 +5368,7 @@ InputEventInjectionResult InputDispatcher::injectInputEvent(const InputEvent* ev
+@@ -5352,7 +5369,7 @@ InputEventInjectionResult InputDispatcher::injectInputEvent(const InputEvent* ev
  InputEventInjectionResult InputDispatcher::injectInputEventToApplication(
          const InputEvent* event, std::optional<gui::Uid> targetUid,
          InputEventInjectionSync syncMode, std::chrono::milliseconds timeout,
@@ -261,7 +262,7 @@ index cf30e9d..3df2056 100644
      Result<void> eventValidation = validateInputEvent(*event);
      if (!eventValidation.has_value()) {
          LOG(INFO) << "Injection failed: invalid event: " << eventValidation.error();
-@@ -5381,20 +5398,20 @@ InputEventInjectionResult InputDispatcher::injectInputEventToApplication(
+@@ -5382,20 +5399,20 @@ InputEventInjectionResult InputDispatcher::injectInputEventToApplication(
      // A Droidloom key names the host keyboard it was typed on. Apps read its
      // characters from that device's selected layout; the virtual keyboard's
      // would type US symbols on an AZERTY or QWERTZ host.
@@ -285,7 +286,7 @@ index cf30e9d..3df2056 100644
  
      std::queue<std::unique_ptr<EventEntry>> injectedEntries;
      switch (event->getType()) {
-@@ -6036,7 +6053,7 @@ bool InputDispatcher::DispatcherTouchState::canWindowReceiveMotion(
+@@ -6037,7 +6054,7 @@ bool InputDispatcher::DispatcherTouchState::canWindowReceiveMotion(
      // whichever Android task happens to be internally topmost.
      const bool hasExternalApplicationTarget =
              motionEntry.injectionState != nullptr &&
@@ -294,7 +295,7 @@ index cf30e9d..3df2056 100644
      if (!hasExternalApplicationTarget) {
          const auto [x, y] = resolveTouchedPosition(motionEntry);
          DispatcherWindowInfo::TouchOcclusionInfo occlusionInfo =
-@@ -6325,11 +6342,11 @@ void InputDispatcher::setHostControllerTarget(ui::LogicalDisplayId displayId,
+@@ -6326,11 +6343,11 @@ void InputDispatcher::setHostControllerTarget(ui::LogicalDisplayId displayId,
      ScopedSyntheticEventTracer traceContext(mTracer);
      // Buttons held in the application that loses the controllers come up as
      // cancelled, as when Android's own focus leaves a window.
@@ -309,7 +310,7 @@ index cf30e9d..3df2056 100644
          if (window != nullptr) {
              for (const DeviceId deviceId : mHostControllerDevices) {
                  CancellationOptions options(CancellationOptions::Mode::CANCEL_NON_POINTER_EVENTS,
-@@ -6340,7 +6357,9 @@ void InputDispatcher::setHostControllerTarget(ui::LogicalDisplayId displayId,
+@@ -6341,7 +6358,9 @@ void InputDispatcher::setHostControllerTarget(ui::LogicalDisplayId displayId,
          }
      }
      mHostControllerRouting = true;
