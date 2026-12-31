@@ -34,6 +34,7 @@ use wayland_server::{
 };
 struct TaskWindow {
     android_task: Option<u64>,
+    logical_size: Option<(u32, u32)>,
 }
 struct App {
     clipboard: clipboard::Clipboard,

@@ -5,7 +5,8 @@
 //! presenter answers with drag outcomes and, while an Android drag is active,
 //! forwards Wayland drag targets to the originating Android task.
 
-use super::{Event, Events, framework_peer, spawn_background, wire};
+use super::{Event, Events, spawn_background, wire};
+use droidloom_denial_ipc::identity::{aid, is_android};
 use std::{
     fs,
     io,
@@ -58,7 +59,7 @@ impl DragBridge {
 
     pub fn pump(&mut self, events: &Events, directory: &Arc<tempfile::TempDir>) {
         while let Ok((socket, _)) = self.listener.accept() {
-            if !framework_peer(&socket).unwrap_or(false) {
+            if !is_android(&socket, aid::SYSTEM).unwrap_or(false) {
                 continue;
             }
             if let Some(old) = self.active_socket.take() {
@@ -162,5 +163,3 @@ impl Drop for DragBridge {
         let _ = fs::remove_file(&self.socket_path);
     }
 }
-
-

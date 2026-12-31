@@ -215,7 +215,13 @@ impl App {
                 if let Some(serial) = down_serial {
                     if !self.widget_touch_down(PEN_TOUCH_ID, &surface, position, millis) {
                         let tip = (serial, millis, PEN_TOUCH_ID);
-                        self.title_bar_touched(conn, qh, Some(&seat), &surface, tip, position);
+                        let others = self.touch_contacts.len()
+                            + usize::from(
+                                self.title_bars
+                                    .as_ref()
+                                    .is_some_and(|bars| bars.touched.is_some()),
+                            );
+                        self.title_bar_touched(conn, qh, Some(&seat), &surface, tip, position, others);
                     }
                 } else if contact {
                     self.widget_touch_motion(PEN_TOUCH_ID, position, millis);

@@ -37,7 +37,7 @@ diff --git a/services/inputflinger/dispatcher/InputDispatcher.cpp b/services/inp
 index 8f2571f..4edfe78 100644
 --- a/services/inputflinger/dispatcher/InputDispatcher.cpp
 +++ b/services/inputflinger/dispatcher/InputDispatcher.cpp
-@@ -642,16 +642,23 @@ bool isWindowOwnedBy(const sp<WindowInfoHandle>& windowHandle, gui::Pid pid, gui
+@@ -642,16 +642,24 @@ bool isWindowOwnedBy(const sp<WindowInfoHandle>& windowHandle, gui::Pid pid, gui
  // entry is a targeted injection whose uid target doesn't match the window owner.
  std::optional<std::string> verifyTargetedInjection(const sp<WindowInfoHandle>& window,
                                                     const EventEntry& entry) {
