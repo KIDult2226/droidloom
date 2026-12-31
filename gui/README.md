@@ -68,6 +68,16 @@ cargo run --locked --manifest-path gui/tool/Cargo.toml -- lock
 - `CARGO_TARGET_DIR` puts Cargo's output elsewhere than
   `~/.cache/droidloom-gui/target`.
 
+## Vulkan requirement
+
+The window renders with GPUI's Vulkan backend. GPUI falls back silently to an
+OpenGL backend when no Vulkan ICD is available, but that backend does not
+render this UI correctly (missing glyphs, clipped text, blank buttons and
+missing icons). `droidloom-gui` checks for a usable Vulkan instance before
+opening a window and exits with a clear error instead. Install a Vulkan ICD for
+your GPU (for example `mesa`, `vulkan-intel`, `vulkan-radeon` or
+`nvidia-utils`); `vulkan-icd-loader` alone does not include a driver.
+
 ## The package
 
 Every Droidloom release ships `droidloom-gui` for x86_64 and aarch64 in the
