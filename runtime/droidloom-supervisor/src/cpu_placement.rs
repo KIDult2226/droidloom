@@ -5,7 +5,11 @@
 //! The separate hierarchy leaves Android's v2 memory/freezer groups untouched.
 use droidloom_cpu_placement::{CpuSet, Groups};
 use droidloom_denial_ipc::identity::AndroidIds;
-use std::{ffi::CString, fs, io, path::Path};
+use std::{
+    ffi::CString,
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 fn mount(
     source: &str,
@@ -41,16 +45,19 @@ pub(crate) struct Controllers {
     pub(crate) blkio: bool,
     /// The cpuset init policy, present when the cell cpuset is ready.
     pub(crate) cpu_policy: Option<String>,
+    /// Android's cgroup v2 memory controller is active at the cell root.
+    pub(crate) memory: bool,
 }
 
 impl Controllers {
     /// Whether Android may use `controller`. The legacy cpu hierarchy cannot
-    /// be created from the cell's cgroup namespace, and v2 memory cannot be
-    /// delegated below the namespace root, which holds Android init.
+    /// be created from the cell's cgroup namespace. Memory is available only
+    /// when the cell's namespace root could be kept empty for activation.
     pub(crate) fn provides(&self, controller: &str) -> bool {
         match controller {
             "blkio" => self.blkio,
             "cpuset" => self.cpu_policy.is_some(),
+            "memory" => self.memory,
             "cgroup2" | "freezer" => true,
             _ => false,
         }
@@ -97,9 +104,48 @@ pub(crate) fn prepare(
     )?;
     // SAFETY: single-threaded cell entry, before Android starts. Each legacy
     // root is now private; v2 still captures the original lifecycle domain.
+    // droidloomd runs in a child subgroup of the cell root. /sys/fs/cgroup is
+    // synthetic at this point, so mount a temporary cgroup2 view of the host
+    // cgroup namespace to move back into the cell root before unsharing.
+    let cell_cgroup = std::env::var_os("DROIDLOOM_CELL_CGROUP").map(PathBuf::from);
+    if let Some(cell_root) = &cell_cgroup {
+        let rel = cell_root
+            .strip_prefix("/sys/fs/cgroup")
+            .unwrap_or(cell_root.as_path());
+        let parent_dir = root.parent().unwrap_or(root);
+        let pre_view = parent_dir.join("cgroup-pre-view");
+        let _ = fs::remove_dir(&pre_view);
+        fs::create_dir(&pre_view)?;
+        if mount_cgroup2(&pre_view, true).is_err() && mount_cgroup2(&pre_view, false).is_err() {
+            let _ = fs::remove_dir(&pre_view);
+            return Err(io::Error::other(
+                "mount temporary host cgroup2 view for cell root",
+            ));
+        }
+        let target = pre_view.join(rel.strip_prefix("/").unwrap_or(rel));
+        let result = fs::write(target.join("cgroup.procs"), "0");
+        let _ = unmount(&pre_view);
+        let _ = fs::remove_dir(&pre_view);
+        result.map_err(|error| {
+            io::Error::other(format!(
+                "could not leave daemon subgroup for cell cgroup root: {error}"
+            ))
+        })?;
+    }
     if unsafe { libc::unshare(libc::CLONE_NEWCGROUP) } != 0 {
         return Err(io::Error::last_os_error());
     }
+    let memory = if cell_cgroup.is_some() {
+        match prepare_memory_controller(root) {
+            Ok(memory) => memory,
+            Err(error) => {
+                eprintln!("Droidloom Android memory controller unavailable: {error}");
+                false
+            }
+        }
+    } else {
+        false
+    };
     let cpu_policy = cpuset.then(|| {
         eprintln!(
             "Droidloom Android cpuset: cell={cell} normal={} big={} little={}",
@@ -113,7 +159,92 @@ pub(crate) fn prepare(
         );
         init_policy(&normal, groups.as_ref())
     });
-    Ok(Controllers { blkio, cpu_policy })
+    Ok(Controllers {
+        blkio,
+        cpu_policy,
+        memory,
+    })
+}
+
+/// Mount a fresh cgroup2 view of the cell's namespace root, move init into a
+/// child group, and activate the memory controller there. Android's
+/// CgroupSetup later mounts its own view and creates per-app groups below it.
+fn prepare_memory_controller(root: &Path) -> io::Result<bool> {
+    let parent = root.parent().unwrap_or(root);
+    let view = parent.join("cgroup-view");
+    let _ = fs::remove_dir(&view);
+    fs::create_dir(&view)?;
+    if let Err(error) = mount_cgroup2(&view, true) {
+        if let Err(second) = mount_cgroup2(&view, false) {
+            let _ = fs::remove_dir(&view);
+            return Err(io::Error::other(format!(
+                "mount cgroup2 view: {error}; retry: {second}"
+            )));
+        }
+    }
+    let result = (|| -> io::Result<bool> {
+        let init = view.join("init");
+        fs::create_dir_all(&init)?;
+        fs::write(init.join("cgroup.procs"), "0")?;
+        let procs = fs::read_to_string(view.join("cgroup.procs"))?;
+        if !procs.trim().is_empty() {
+            eprintln!(
+                "Droidloom Android cell cgroup root is not empty: {}",
+                procs.trim().replace('\n', " ")
+            );
+            return Ok(false);
+        }
+        let available = fs::read_to_string(view.join("cgroup.controllers"))?;
+        if !available.split_whitespace().any(|name| name == "memory") {
+            return Ok(false);
+        }
+        let enabled = fs::read_to_string(view.join("cgroup.subtree_control"))?;
+        if !enabled.split_whitespace().any(|name| name == "memory") {
+            fs::write(view.join("cgroup.subtree_control"), "+memory")?;
+        }
+        let enabled = fs::read_to_string(view.join("cgroup.subtree_control"))?;
+        Ok(enabled.split_whitespace().any(|name| name == "memory"))
+    })();
+    if let Err(error) = unmount(&view) {
+        eprintln!(
+            "Droidloom Android cgroup view {} did not unmount: {error}",
+            view.display()
+        );
+    }
+    let _ = fs::remove_dir(&view);
+    result
+}
+
+fn mount_cgroup2(target: &Path, recursive_prot: bool) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let source = CString::new("none")?;
+    let target_c = CString::new(target.as_os_str().as_bytes())?;
+    let kind = CString::new("cgroup2")?;
+    let data = recursive_prot.then(|| CString::new("memory_recursiveprot").unwrap());
+    let result = unsafe {
+        libc::mount(
+            source.as_ptr(),
+            target_c.as_ptr(),
+            kind.as_ptr(),
+            libc::MS_NODEV | libc::MS_NOEXEC | libc::MS_NOSUID,
+            data.as_ref()
+                .map_or(std::ptr::null(), |data| data.as_ptr().cast()),
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn unmount(target: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let target = CString::new(target.as_os_str().as_bytes())?;
+    // SAFETY: the path is NUL-terminated and this mount belongs to our private namespace.
+    if unsafe { libc::umount2(target.as_ptr(), 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Gives Android's root the group at `path`. Its limits stay the host's: the
@@ -366,6 +497,7 @@ mod tests {
         let controllers = Controllers {
             blkio: true,
             cpu_policy: Some(String::new()),
+            memory: false,
         };
         let after = task_profiles(&[source.into()], &controllers).unwrap();
         let after: serde_json::Value = serde_json::from_str(&after[0]).unwrap();
@@ -395,6 +527,7 @@ mod tests {
         let controllers = Controllers {
             blkio: true,
             cpu_policy: None,
+            memory: false,
         };
         let after = task_profiles(&[system.into(), vendor.into()], &controllers).unwrap();
         let system: serde_json::Value = serde_json::from_str(&after[0]).unwrap();
@@ -418,6 +551,24 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn keeps_memory_attributes_when_the_cell_provides_memory() {
+        let system = r#"{"Attributes":[
+          {"Name":"MemEvents","Controller":"memory","File":"memory.events"},
+          {"Name":"FreezerState","Controller":"freezer","File":"cgroup.freeze"}],
+          "Profiles":[
+          {"Name":"Frozen","Actions":[{"Name":"SetAttribute","Params":{"Name":"FreezerState","Value":"1"}}]}]}"#;
+        let controllers = Controllers {
+            blkio: true,
+            cpu_policy: None,
+            memory: true,
+        };
+        let after = task_profiles(&[system.into()], &controllers).unwrap();
+        let system: serde_json::Value = serde_json::from_str(&after[0]).unwrap();
+        assert_eq!(system["Attributes"].as_array().unwrap().len(), 2);
+        assert_eq!(system["Attributes"][0]["Name"], "MemEvents");
     }
 }
 

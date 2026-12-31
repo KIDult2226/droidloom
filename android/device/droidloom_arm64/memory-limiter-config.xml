@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Android MemoryLimiter limits for Droidloom cells. Values are MiB.
+  Droidloom shares the host kernel and RAM with the Linux desktop, so these
+  are deliberately smaller than a phone's whole-RAM limits. Each process
+  gets its own limits according to its ActivityManager process state:
+  visible (TOP/IMPORTANT_FOREGROUND/TOP_SLEEPING), not visible
+  (services, receivers, background, home) and cached (swap unlimited, high
+  unchanged). Limits are per process; they are not an aggregate per package.
+-->
+<MemoryLimiterConfig>
+  <version>1</version>
+  <configList>
+    <!-- 16 GB class: MemTotal is about 14.3 GiB after reserved memory. -->
+    <limitSet>
+      <minimumRequiredMemTotal>14000</minimumRequiredMemTotal>
+      <memVisible>6144</memVisible>
+      <memNotVisible>768</memNotVisible>
+      <swapVisible>2048</swapVisible>
+      <swapNotVisible>512</swapNotVisible>
+    </limitSet>
+    <!-- 12 GB class. -->
+    <limitSet>
+      <minimumRequiredMemTotal>10240</minimumRequiredMemTotal>
+      <memVisible>4096</memVisible>
+      <memNotVisible>768</memNotVisible>
+      <swapVisible>1536</swapVisible>
+      <swapNotVisible>512</swapNotVisible>
+    </limitSet>
+    <!-- 8 GB class. -->
+    <limitSet>
+      <minimumRequiredMemTotal>7000</minimumRequiredMemTotal>
+      <memVisible>3072</memVisible>
+      <memNotVisible>768</memNotVisible>
+      <swapVisible>1024</swapVisible>
+      <swapNotVisible>512</swapNotVisible>
+    </limitSet>
+  </configList>
+</MemoryLimiterConfig>

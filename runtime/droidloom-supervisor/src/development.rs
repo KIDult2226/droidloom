@@ -506,6 +506,9 @@ pub fn start_development_cell(
             OsStr::new("--spec"),
             spec_path.as_os_str(),
         ]);
+    if let Some(cell_cgroup) = crate::cgroup_delegation::cell_cgroup_root() {
+        command.env("DROIDLOOM_CELL_CGROUP", cell_cgroup);
+    }
     // If the lifecycle owner disappears even under SIGKILL or a crash,
     // terminate `unshare`; its --kill-child=KILL contract and Android PID 1's
     // PR_SET_PDEATHSIG(SIGKILL) then tear down the entire PID namespace.
@@ -1034,7 +1037,8 @@ fn exec_android_init(spec: &CellSpec, calls: Option<SeqPacket>) -> DevelopmentEr
     // pairing applies to all Android children, including mapper clients.
     init.env_remove("MESA_LOADER_DRIVER_OVERRIDE")
         .env_remove("vendor.minigbm.allocator")
-        .env_remove("vendor.minigbm.vram");
+        .env_remove("vendor.minigbm.vram")
+        .env_remove("DROIDLOOM_CELL_CGROUP");
     if spec.graphics_backend != crate::GraphicsBackend::Drm {
         init.env("vendor.minigbm.allocator", "dma_heap_images");
     }
@@ -1622,20 +1626,30 @@ fn attach_tree(tree: &OwnedFd, target: &Path) -> Result<(), DevelopmentError> {
 fn mount_proc_and_sys(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentError> {
     let proc = root.join("proc");
     mount_filesystem("proc", &proc, "nosuid,nodev,noexec")?;
-    // Keep procfs itself writable, but make the root view read-only with bind
-    // mount flags. A plain `remount,ro` would make the proc superblock
-    // read-only, preventing any writable child view from accepting sysctl
-    // writes. Android's IpClient must tune the network-namespace-local
-    // controls before it provisions an address.
+    // Keep /proc writable at the mount point so LMKD can write
+    // /proc/<pid>/oom_score_adj (the kernel still gates lowering it behind
+    // CAP_SYS_RESOURCE in the initial user namespace), and protect global
+    // sysctls with a read-only /proc/sys bind mount instead. A plain
+    // `remount,ro` on the root bind would also make the proc superblock
+    // read-only and block writable child views.
     bind_mount(&proc, &proc, false)?;
-    remount(&proc, "bind,ro,nosuid,nodev,noexec")?;
+    remount(&proc, "bind,rw,nosuid,nodev,noexec")?;
+    let proc_sys = proc.join("sys");
+    bind_mount(&proc_sys, &proc_sys, false)?;
+    remount(&proc_sys, "bind,ro,nosuid,nodev,noexec")?;
 
     // Linux isolates /proc/sys/net through the cell's network namespace, so
-    // expose just that subtree as writable. Global controls and sysrq-trigger
-    // remain behind the read-only parent proc mount.
+    // expose just that subtree as writable on top of the read-only /proc/sys.
     let network_sysctls = proc.join("sys/net");
     bind_mount(&network_sysctls, &network_sysctls, false)?;
     remount(&network_sysctls, "bind,rw,nosuid,nodev,noexec")?;
+    // LMKD registers PSI triggers on /proc/pressure. Bind only this procfs
+    // directory writable; non-privileged processes can create only 2s windows.
+    let pressure = proc.join("pressure");
+    if pressure.is_dir() {
+        bind_mount(&pressure, &pressure, false)?;
+        remount(&pressure, "bind,rw,nosuid,nodev,noexec")?;
+    }
     project_private_bpf_sysctls(spec, root)?;
 
     // Do not expose the host sysfs device tree. ueventd coldboot would
@@ -2484,6 +2498,13 @@ fn bind_development_cgroups(
                 .as_str()
                 .is_some_and(|name| controllers.provides(name))
         });
+    if let Some(v2) = config["Cgroups2"]["Controllers"].as_array_mut() {
+        v2.retain(|controller| {
+            controller["Controller"]
+                .as_str()
+                .is_some_and(|name| controllers.provides(name))
+        });
+    }
     let source = directory.join("cgroups.json");
     fs::write(
         &source,
@@ -3062,6 +3083,34 @@ mod tests {
                 .all(|controller| controller["Optional"] == true)
         );
         assert_eq!(document["Cgroups2"]["Path"], "/sys/fs/cgroup");
+        assert!(
+            document["Cgroups2"]["Controllers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|controller| controller["Controller"] == "memory")
+        );
+    }
+
+    #[test]
+    fn memory_limiter_config_covers_this_cell_memory() {
+        let xml = include_str!("../../../android/device/droidloom_arm64/memory-limiter-config.xml");
+        assert!(xml.contains("<minimumRequiredMemTotal>14000</minimumRequiredMemTotal>"));
+        assert!(xml.contains("<memNotVisible>768</memNotVisible>"));
+        // The real parser runs in Android; this guards the schema's element order.
+        let elements = [
+            "<minimumRequiredMemTotal>",
+            "<memVisible>",
+            "<memNotVisible>",
+            "<swapVisible>",
+            "<swapNotVisible>",
+        ];
+        let mut last = 0;
+        for element in elements {
+            let position = xml.find(element).unwrap();
+            assert!(position > last);
+            last = position;
+        }
     }
 
     #[test]

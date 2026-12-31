@@ -2461,13 +2461,17 @@ fn cell_stats(host_pid: u32, init: Option<u32>, started: Instant) -> CellStats {
             .ok()
             .filter(|metadata| metadata.file_type().is_socket())
     };
-    let group = fs::read_to_string(format!("/proc/{host_pid}/cgroup"))
-        .ok()
-        .and_then(|text| {
-            text.lines()
-                .find_map(|line| line.strip_prefix("0::").map(str::to_owned))
-        })
-        .map(|path| PathBuf::from("/sys/fs/cgroup").join(path.trim_start_matches('/')));
+    let group = crate::cgroup_delegation::cell_cgroup_root()
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            fs::read_to_string(format!("/proc/{host_pid}/cgroup"))
+                .ok()
+                .and_then(|text| {
+                    text.lines()
+                        .find_map(|line| line.strip_prefix("0::").map(str::to_owned))
+                })
+                .map(|path| PathBuf::from("/sys/fs/cgroup").join(path.trim_start_matches('/')))
+        });
     let read = |name: &str| {
         group
             .as_ref()

@@ -10,15 +10,42 @@ use std::ffi::CString;
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 const CONTROLLERS: [&str; 2] = ["memory", "pids"];
+const DAEMON_SUBGROUP: &str = "daemon";
+
+/// Host cgroup path of the cell's cgroup namespace root, when droidloomd runs
+/// in a delegated systemd unit subgroup.
+static CELL_ROOT: OnceLock<PathBuf> = OnceLock::new();
+
+/// The cell's cgroup namespace root, if droidloomd isolated itself there.
+pub fn cell_cgroup_root() -> Option<&'static Path> {
+    CELL_ROOT.get().map(PathBuf::as_path)
+}
 
 /// Turns the cell's controllers on in droidloomd's parent group when systemd
-/// delegated that group; does nothing anywhere else.
+/// delegated that group; does nothing anywhere else. It then moves droidloomd
+/// into a child subgroup so the cell's namespace root stays free of processes
+/// and Android can activate the v2 memory controller for per-app limits.
 pub fn enable_delegated_controllers() {
-    let result = fs::read_to_string("/proc/self/cgroup")
-        .and_then(|membership| enable(Path::new("/sys/fs/cgroup"), &membership));
+    let result = fs::read_to_string("/proc/self/cgroup").and_then(|membership| {
+        let root = Path::new("/sys/fs/cgroup");
+        let request = enable(root, &membership)?;
+        let Some(own) = own_group(root, &membership) else {
+            return Ok(request);
+        };
+        let Some(parent) = own.parent() else {
+            return Ok(request);
+        };
+        if parent == root || !delegated(parent) {
+            return Ok(request);
+        }
+        isolate_daemon(&own)?;
+        let _ = CELL_ROOT.set(own);
+        Ok(request)
+    });
     match result {
         Ok(Some(request)) => eprintln!("droidloomd: delegated cgroup controllers {request}"),
         Ok(None) => {}
@@ -28,17 +55,51 @@ pub fn enable_delegated_controllers() {
     }
 }
 
+fn own_group(root: &Path, membership: &str) -> Option<PathBuf> {
+    let own = membership
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))?;
+    let own = own.trim();
+    if own == "/" {
+        return None;
+    }
+    let path = root.join(own.strip_prefix('/').unwrap_or(own));
+    (path != root).then_some(path)
+}
+
+/// Moves this process out of the cell's namespace root into a child group.
+/// Its future children inherit the child; the cell entry moves back to the
+/// root before unsharing its cgroup namespace, then into `init` before
+/// Android starts.
+fn isolate_daemon(own: &Path) -> io::Result<()> {
+    let daemon = own.join(DAEMON_SUBGROUP);
+    fs::create_dir_all(&daemon)?;
+    fs::write(daemon.join("cgroup.procs"), std::process::id().to_string())?;
+    let remaining = fs::read_to_string(own.join("cgroup.procs"))?;
+    if !remaining.trim().is_empty() {
+        eprintln!(
+            "droidloomd: cell cgroup root {} still has processes: {}",
+            own.display(),
+            remaining.trim().replace('\n', " ")
+        );
+    }
+    Ok(())
+}
+
 fn enable(root: &Path, membership: &str) -> io::Result<Option<String>> {
-    let Some(own) = membership.lines().find_map(|line| line.strip_prefix("0::")) else {
+    let Some(own) = own_group(root, membership) else {
         return Ok(None);
     };
-    let Some(parent) = Path::new(own.trim()).parent() else {
+    let Some(parent) = own.parent() else {
         return Ok(None);
     };
-    let parent = root.join(parent.strip_prefix("/").unwrap_or(parent));
-    if parent == root || !delegated(&parent) {
+    if parent == root || !delegated(parent) {
         return Ok(None);
     }
+    enable_in(parent)
+}
+
+fn enable_in(parent: &Path) -> io::Result<Option<String>> {
     let available = fs::read_to_string(parent.join("cgroup.controllers"))?;
     let enabled = fs::read_to_string(parent.join("cgroup.subtree_control"))?;
     let listed =
