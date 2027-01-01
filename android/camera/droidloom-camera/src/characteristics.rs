@@ -1,7 +1,9 @@
 //! What Android is told about a braun camera: a LIMITED, backward
-//! compatible camera whose frames come upright, so its sensor orientation
-//! is 0, with braun's auto exposure, white balance and focus behind 3A
-//! modes that are always on.
+//! compatible camera, with braun's auto exposure, white balance and focus
+//! behind 3A modes that are always on. Rear frames are upright with sensor
+//! orientation 0; front frames use the common 270° sensor orientation so
+//! apps that derive their own preview matrix agree with CameraService's
+//! buffer transform.
 //!
 //! Zoom is a crop region, which the camera service also derives from
 //! `CONTROL_ZOOM_RATIO`. Every YUV and private size is scaled from braun's
@@ -50,6 +52,18 @@ const PITCH_MM: f32 = 0.0018;
 /// over a sensor of `MAIN_WIDTH_MM`.
 const MAIN_FOCAL_MM: f32 = 4.7;
 const MAIN_WIDTH_MM: f32 = 5.5;
+
+/// The clockwise angle Android must rotate `camera`'s sensor buffers to
+/// make them upright in the device's natural orientation. The front camera
+/// uses the common 270° orientation so consumers that derive their preview
+/// matrix from this metadata (rather than from SurfaceTexture's buffer
+/// transform) agree with the buffer transform CameraService applies.
+pub fn sensor_orientation(camera: &Camera) -> i32 {
+    match camera.facing {
+        Facing::Front => 270,
+        Facing::Back | Facing::External => 0,
+    }
+}
 
 /// The sizes `camera` streams in YUV and private formats.
 pub fn stream_sizes(camera: &Camera) -> Vec<(u32, u32)> {
@@ -229,7 +243,7 @@ pub fn characteristics(camera: &Camera) -> Metadata {
     out.set_i64(tags::SCALER_AVAILABLE_STALL_DURATIONS, &stalls);
     // Centre only.
     out.set_u8(tags::SCALER_CROPPING_TYPE, &[0]);
-    out.set_i32(tags::SENSOR_ORIENTATION, &[0]);
+    out.set_i32(tags::SENSOR_ORIENTATION, &[sensor_orientation(camera)]);
     out.set_i32(tags::SENSOR_AVAILABLE_TEST_PATTERN_MODES, &[0]);
     out.set_i32(tags::SENSOR_INFO_ACTIVE_ARRAY_SIZE, &[0, 0, width, height]);
     out.set_i32(tags::SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE, &[0, 0, width, height]);
@@ -337,6 +351,7 @@ mod tests {
         assert!(!sizes.contains(&(1920, 1080)));
         let metadata = characteristics(&front);
         assert_eq!(metadata.u8(tags::LENS_FACING), Some(0));
+        assert_eq!(metadata.i32s(tags::SENSOR_ORIENTATION), Some([270][..].to_vec()));
         let configurations = metadata.i32s(tags::SCALER_AVAILABLE_STREAM_CONFIGURATIONS).unwrap();
         assert_eq!(configurations.len(), (sizes.len() * 3 + 1) * 4);
         assert!(configurations.chunks(4).any(|entry| entry == [format::BLOB, 1440, 1080, 0]));

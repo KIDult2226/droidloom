@@ -68,7 +68,7 @@ use android_hardware_graphics_common::aidl::android::hardware::graphics::common:
 use binder::{BinderFeatures, Interface, ProcessState, Status, Strong};
 use droidloom_camera::braun::{self, Reply};
 use droidloom_camera::characteristics::{
-    MAX_ZOOM, characteristics, default_request, stream_sizes,
+    MAX_ZOOM, characteristics, default_request, sensor_orientation, stream_sizes,
 };
 use droidloom_camera::control::Control;
 use droidloom_camera::exif;
@@ -587,7 +587,10 @@ impl Worker {
         }
 
         let streams = lock(&self.shared.state).streams.clone();
-        let mirrored = self.camera.facing == Facing::Front;
+        let buffer_orientation = match self.camera.facing {
+            Facing::Front => frame::Orientation::Front270,
+            Facing::Back | Facing::External => frame::Orientation::Identity,
+        };
         let mut returned = Vec::new();
         let mut errors = Vec::new();
         let Request { frame: frame_number, outputs, .. } = request;
@@ -596,7 +599,10 @@ impl Worker {
             if configured.is_some_and(|stream| stream.blob) {
                 let buffer_size = configured.map_or(0, |stream| stream.buffer_size);
                 let photo_size = configured.and_then(|stream| stream.photo_size);
-                let degrees = Control::jpeg_orientation(&settings);
+                // Braun's photos are already upright in the device's natural
+                // orientation; consumers compute their JPEG rotation relative
+                // to the sensor orientation we advertise.
+                let degrees = Control::jpeg_orientation(&settings) - sensor_orientation(&self.camera);
                 let orientation = exif::orientation(degrees);
                 if let Err(output) = self.shoot(frame_number, output, buffer_size, photo_size, orientation) {
                     eprintln!("droidloom camera {}: braun was not asked for a photo", self.camera.id);
@@ -628,9 +634,9 @@ impl Worker {
                             planes: &planes,
                             memory,
                         };
-                        // Android's buffers are what the sensor sees; braun
-                        // mirrors the front camera's preview.
-                        frame::fill(&source, &mut target, mirrored).is_ok()
+                        // Lay the buffer out as the sensor orientation we
+                        // advertise and Android's stream transform expect.
+                        frame::fill(&source, &mut target, buffer_orientation).is_ok()
                     }) == Ok(true)
                 });
             if !filled {

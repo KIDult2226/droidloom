@@ -19,6 +19,38 @@ pub mod fourcc {
     pub const R8: u32 = code(*b"R8  ");
 }
 
+/// How `fill` lays a camera buffer out for Android's stream transform.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Orientation {
+    /// Upright buffer, identity display transform (rear camera at 0°).
+    Identity,
+    /// Upright buffer mirrored left-right (front camera at 0°).
+    MirrorHorizontal,
+    /// Front camera at sensor orientation 270°: Android's
+    /// `FLIP_H | ROT_90` stream transform, with the buffer's width and
+    /// height swapped on display.
+    Front270,
+}
+
+impl Orientation {
+    fn display_size(self, width: usize, height: usize) -> (usize, usize) {
+        match self {
+            Self::Identity | Self::MirrorHorizontal => (width, height),
+            Self::Front270 => (height, width),
+        }
+    }
+
+    /// The displayed pixel for buffer pixel (`x`, `y`), matching
+    /// `android::ui::Transform` for the stream's buffer transform.
+    fn display_pixel(self, x: usize, y: usize, width: usize, height: usize) -> (usize, usize) {
+        match self {
+            Self::Identity => (x, y),
+            Self::MirrorHorizontal => (width - 1 - x, y),
+            Self::Front270 => (height - 1 - y, width - 1 - x),
+        }
+    }
+}
+
 /// A BGRA frame, rows packed.
 pub struct Source<'a> {
     /// `width` x `height` x 4 bytes.
@@ -94,14 +126,16 @@ struct Sampler<'a> {
     source: &'a Source<'a>,
     columns: Vec<(usize, u32)>,
     rows: Vec<(usize, u32)>,
-    flip: bool,
+    orientation: Orientation,
+    width: usize,
+    height: usize,
 }
 
 impl Sampler<'_> {
     /// R, G, B of output pixel (`x`, `y`).
     #[inline]
     fn rgb(&self, x: usize, y: usize) -> [u32; 3] {
-        let x = if self.flip { self.columns.len() - 1 - x } else { x };
+        let (x, y) = self.orientation.display_pixel(x, y, self.width, self.height);
         let (x0, wx) = self.columns[x];
         let (y0, wy) = self.rows[y];
         let x1 = (x0 + 1).min(self.source.width - 1);
@@ -147,11 +181,15 @@ fn plane_fits(plane: Plane, row_bytes: usize, rows: usize, length: usize) -> boo
                 .is_some_and(|end| end <= length)
 }
 
-/// Fills `target` with the middle of `source`, mirrored across if `flip`.
+/// Fills `target` with the middle of `source`, laid out for `orientation`.
 ///
 /// # Errors
 /// [`Unfilled`] for a format it does not write or planes that do not fit.
-pub fn fill(source: &Source<'_>, target: &mut Target<'_>, flip: bool) -> Result<(), Unfilled> {
+pub fn fill(
+    source: &Source<'_>,
+    target: &mut Target<'_>,
+    orientation: Orientation,
+) -> Result<(), Unfilled> {
     let (width, height) = (target.width, target.height);
     if width == 0
         || height == 0
@@ -161,12 +199,16 @@ pub fn fill(source: &Source<'_>, target: &mut Target<'_>, flip: bool) -> Result<
     {
         return Err(Unfilled::Bounds);
     }
-    let (left, top, seen_x, seen_y) = crop(source.width, source.height, width, height);
+    let (display_width, display_height) = orientation.display_size(width, height);
+    let (left, top, seen_x, seen_y) =
+        crop(source.width, source.height, display_width, display_height);
     let sampler = Sampler {
         source,
-        columns: axis(width, left, seen_x, source.width),
-        rows: axis(height, top, seen_y, source.height),
-        flip,
+        columns: axis(display_width, left, seen_x, source.width),
+        rows: axis(display_height, top, seen_y, source.height),
+        orientation,
+        width,
+        height,
     };
     let length = target.memory.len();
     let (chroma_width, chroma_height) = (width.div_ceil(2), height.div_ceil(2));
@@ -261,7 +303,7 @@ mod tests {
         let mut memory = vec![0; 64 * 3];
         let planes = [Plane { offset: 0, stride: 64 }];
         let mut target = Target { fourcc: fourcc::ABGR8888, width: 4, height: 3, planes: &planes, memory: &mut memory };
-        fill(&source, &mut target, false).unwrap();
+        fill(&source, &mut target, Orientation::Identity).unwrap();
         assert_eq!(&memory[..8], &[30, 20, 10, 255, 30, 20, 10, 255]);
         assert_eq!(&memory[64..68], &[30, 20, 10, 255]);
         assert_eq!(memory[16], 0, "the stride's padding is left alone");
@@ -274,14 +316,14 @@ mod tests {
         let mut memory = vec![0; 16 + 8];
         let planes = [Plane { offset: 0, stride: 4 }, Plane { offset: 16, stride: 4 }];
         let mut target = Target { fourcc: fourcc::NV12, width: 4, height: 4, planes: &planes, memory: &mut memory };
-        fill(&source, &mut target, false).unwrap();
+        fill(&source, &mut target, Orientation::Identity).unwrap();
         assert!(memory[..16].iter().all(|y| *y == 128));
         assert!(memory[16..].iter().all(|c| *c == 128));
 
         let red = solid(4, 4, [0, 0, 255, 255]);
         let source = Source { bgra: &red, width: 4, height: 4 };
         let mut target = Target { fourcc: fourcc::NV21, width: 4, height: 4, planes: &planes, memory: &mut memory };
-        fill(&source, &mut target, false).unwrap();
+        fill(&source, &mut target, Orientation::Identity).unwrap();
         assert_eq!(memory[0], 77);
         // NV21: Cr first, then Cb.
         assert_eq!(&memory[16..18], &[255, 85]);
@@ -300,11 +342,11 @@ mod tests {
         let mut memory = vec![0; 4];
         let mut target = Target { fourcc: fourcc::YUV420, width: 2, height: 2, planes: &planes, memory: &mut memory };
         // Two planes missing: refused before writing chroma.
-        assert_eq!(fill(&source, &mut target, false), Err(Unfilled::Bounds));
+        assert_eq!(fill(&source, &mut target, Orientation::Identity), Err(Unfilled::Bounds));
         let planes = [Plane { offset: 0, stride: 2 }, Plane { offset: 4, stride: 1 }, Plane { offset: 5, stride: 1 }];
         let mut memory = vec![0; 6];
         let mut target = Target { fourcc: fourcc::YUV420, width: 2, height: 2, planes: &planes, memory: &mut memory };
-        fill(&source, &mut target, true).unwrap();
+        fill(&source, &mut target, Orientation::MirrorHorizontal).unwrap();
         // Square out of 2:1, so the middle 4x4; mirrored, black comes first.
         assert!(memory[0] < 64 && memory[1] > 192, "{memory:?}");
     }
@@ -316,8 +358,37 @@ mod tests {
         let planes = [Plane { offset: 0, stride: 8 }];
         let mut memory = vec![0; 8];
         let mut target = Target { fourcc: fourcc::R8, width: 2, height: 2, planes: &planes, memory: &mut memory };
-        assert_eq!(fill(&source, &mut target, false), Err(Unfilled::Format));
+        assert_eq!(fill(&source, &mut target, Orientation::Identity), Err(Unfilled::Format));
         let mut target = Target { fourcc: fourcc::ABGR8888, width: 2, height: 2, planes: &planes, memory: &mut memory };
-        assert_eq!(fill(&source, &mut target, false), Err(Unfilled::Bounds));
+        assert_eq!(fill(&source, &mut target, Orientation::Identity), Err(Unfilled::Bounds));
+    }
+
+    #[test]
+    fn front_270_uses_android_buffer_transform() {
+        // Encode each source pixel's coordinate in its brightness.
+        let mut frame = Vec::new();
+        for y in 0..4usize {
+            for x in 0..4usize {
+                let value = (y * 4 + x) as u8;
+                frame.extend_from_slice(&[value, value, value, 255]);
+            }
+        }
+        let source = Source { bgra: &frame, width: 4, height: 4 };
+        let planes = [Plane { offset: 0, stride: 16 }];
+        let mut memory = vec![0; 64];
+        let mut target = Target {
+            fourcc: fourcc::ABGR8888,
+            width: 4,
+            height: 4,
+            planes: &planes,
+            memory: &mut memory,
+        };
+        fill(&source, &mut target, Orientation::Front270).unwrap();
+        for y in 0..4usize {
+            for x in 0..4usize {
+                let expected = ((3 - x) * 4 + (3 - y)) as u8;
+                assert_eq!(memory[y * 16 + x * 4], expected, "buffer ({x}, {y})");
+            }
+        }
     }
 }
